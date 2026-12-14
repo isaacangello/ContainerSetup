@@ -338,7 +338,7 @@ function Get-PodmanMachines {
         if ($s.Trim() -eq '') { continue }
         if ($s -match '^\s*NAME\s*$') { continue }
         if ($s -match '^\s*NAME\s+VM TYPE') { continue }
-        $names += $s.Trim()
+        $names += ($s.Trim() -replace '\*+$', '')
     }
     return $names
 }
@@ -356,7 +356,11 @@ function Start-PodmanMachines {
         foreach ($m in $machines) {
             Write-Log "iniciando maquina Podman: $m"
             $r = Invoke-Native $podman @('machine', 'start', $m) 'podman'
-            if ($r.Code -ne 0) { throw "falha ao iniciar a maquina Podman $m" }
+            $alreadyRunning = ($r.Text -match 'already running|is running|machine is running')
+            if ($r.Code -ne 0 -and -not $alreadyRunning) {
+                throw "falha ao iniciar a maquina Podman $m"
+            }
+            if ($alreadyRunning) { Write-Log "maquina Podman $m ja estava rodando" }
         }
     }
 
@@ -643,12 +647,12 @@ function Set-RegistryTrust {
 function New-LocalConnection {
     param(
         [Parameter(Mandatory = $true)][string]$Engine,
-        [Parameter(Mandatory = $true)][string]$Host,
+        [Parameter(Mandatory = $true)][string]$EngineHost,
         [Parameter(Mandatory = $true)][string]$Program,
         [Parameter(Mandatory = $true)][string]$ApiBase,
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][string]$Label,
-        [Parameter(Mandatory = $true)][string]$Controller,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Controller,
         [Parameter(Mandatory = $true)][string[]]$RegistryNames
     )
 
@@ -694,7 +698,7 @@ function New-LocalConnection {
         label = $Label
         description = "Conexao local criada pelo ContainerSetup"
         engine = $Engine
-        host = $Host
+        host = $EngineHost
         settings = $settings
     }
 }
@@ -789,7 +793,7 @@ function Set-RegistriesConfiguration {
         Select-Object -First 1
 
     if (-not $dockerConn) {
-        $dockerConn = New-LocalConnection -Engine 'docker' -Host 'docker.virtualized.vendor' -Program 'docker' -ApiBase 'http://localhost' -Name 'Docker Engine' -Label 'Docker' -Controller '' -RegistryNames @('docker.io')
+        $dockerConn = New-LocalConnection -Engine 'docker' -EngineHost 'docker.virtualized.vendor' -Program 'docker' -ApiBase 'http://localhost' -Name 'Docker Engine' -Label 'Docker' -Controller '' -RegistryNames @('docker.io')
         Set-JsonProperty -Object $settings -Name 'connections' -Value (@($settings.connections) + $dockerConn)
     } else {
         Ensure-ConnectionSettings -Conn $dockerConn -ApiBase 'http://localhost' -Program 'docker'
@@ -801,7 +805,7 @@ function Set-RegistriesConfiguration {
         Select-Object -First 1
 
     if (-not $podmanConn) {
-        $podmanConn = New-LocalConnection -Engine 'podman' -Host 'podman.virtualized.vendor' -Program 'podman' -ApiBase 'http://d' -Name 'Podman Engine' -Label 'Podman' -Controller 'podman' -RegistryNames @('docker.io', 'quay.io')
+        $podmanConn = New-LocalConnection -Engine 'podman' -EngineHost 'podman.virtualized.vendor' -Program 'podman' -ApiBase 'http://d' -Name 'Podman Engine' -Label 'Podman' -Controller 'podman' -RegistryNames @('docker.io', 'quay.io')
         Set-JsonProperty -Object $settings -Name 'connections' -Value (@($settings.connections) + $podmanConn)
     } else {
         Ensure-ConnectionSettings -Conn $podmanConn -ApiBase 'http://d' -Program 'podman' -Controller 'podman'
