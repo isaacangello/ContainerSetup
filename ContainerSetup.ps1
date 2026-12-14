@@ -874,6 +874,11 @@ function Install-RegistriesAction {
     Install-PodmanAction
     Install-ContainerDesktopAction
     Set-RegistriesConfiguration
+    $cdExe = Get-ContainerDesktopLocalExe
+    if ($cdExe) {
+        Write-Log "reabrindo Container Desktop: $cdExe"
+        Start-Process -FilePath $cdExe
+    }
     if (-not (Test-RegistriesSearch)) {
         Write-Log 'aviso: busca de imagens nao passou no teste; revise Docker/Podman/conexoes'
     }

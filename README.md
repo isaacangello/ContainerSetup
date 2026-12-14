@@ -49,7 +49,7 @@ A ação `Registries` faz o fluxo completo:
 2. registra e inicia o serviço Docker;
 3. instala/atualiza Podman e inicia a máquina Podman;
 4. instala/atualiza Container Desktop pelo GitHub;
-5. configura a área **Registries** do Container Desktop;
+5. fecha o Container Desktop, configura a área **Registries** e reabre o app;
 6. testa busca de imagens no Docker e no Podman.
 
 ## Área Registries
