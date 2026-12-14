@@ -753,6 +753,8 @@ function New-LocalConnection {
                 uri = ''
                 relay = ''
             }
+            autoStart = $true
+            autoReconnect = $true
         }
         program = [pscustomobject][ordered]@{
             name = $Program
@@ -812,6 +814,8 @@ function Ensure-ConnectionSettings {
     Set-JsonProperty -Object $Conn.settings.api -Name 'baseURL' -Value $ApiBase
     Set-JsonProperty -Object $Conn.settings.api.connection -Name 'uri' -Value ''
     Set-JsonProperty -Object $Conn.settings.api.connection -Name 'relay' -Value ''
+    Set-JsonProperty -Object $Conn.settings.api -Name 'autoStart' -Value $true
+    Set-JsonProperty -Object $Conn.settings.api -Name 'autoReconnect' -Value $true
 
     if (-not ($Conn.settings.PSObject.Properties.Name -contains 'program') -or $null -eq $Conn.settings.program) {
         Set-JsonProperty -Object $Conn.settings -Name 'program' -Value ([pscustomobject]@{})
@@ -876,35 +880,36 @@ function Set-RegistriesConfiguration {
         Set-JsonProperty -Object $settings -Name 'connections' -Value @()
     }
 
-    $dockerConn = @($settings.connections) |
-        Where-Object { $_.engine -ieq 'docker' -and $_.host -ieq 'docker.virtualized.vendor' } |
-        Select-Object -First 1
-
-    if (-not $dockerConn) {
-        $dockerConn = New-LocalConnection -Engine 'docker' -EngineHost 'docker.virtualized.vendor' -Program 'docker' -ApiBase 'http://localhost' -Name 'Docker Engine' -Label 'Docker' -Controller '' -RegistryNames @('docker.io')
-        Set-JsonProperty -Object $settings -Name 'connections' -Value (@($settings.connections) + $dockerConn)
-    } else {
-        Ensure-ConnectionSettings -Conn $dockerConn -ApiBase 'http://localhost' -Program 'docker'
+    # O Container Desktop já cria conexões padrão "System Docker" e "System Podman".
+# Criar conexões locas duplicadas pode esgotar as instâncias do named pipe e travar a UI.
+# Por isso, as conexões antigas host.docker.local / host.podman.local ficam desativadas.
+foreach ($old in @($settings.connections)) {
+        if ($old.id -ieq 'host.docker.local' -or $old.id -ieq 'host.podman.local') {
+            Set-JsonProperty -Object $old -Name 'disabled' -Value $true
+            if ($old.settings -and $old.settings.api) {
+                Set-JsonProperty -Object $old.settings.api -Name 'autoStart' -Value $false
+                Set-JsonProperty -Object $old.settings.api -Name 'autoReconnect' -Value $false
+            }
+        }
     }
-    Set-RegistryTrust -Settings $dockerConn.settings -Names @('docker.io')
-
-    $podmanConn = @($settings.connections) |
-        Where-Object { $_.engine -ieq 'podman' -and $_.host -ieq 'podman.virtualized.vendor' } |
-        Select-Object -First 1
-
-    if (-not $podmanConn) {
-        $podmanConn = New-LocalConnection -Engine 'podman' -EngineHost 'podman.virtualized.vendor' -Program 'podman' -ApiBase 'http://d' -Name 'Podman Engine' -Label 'Podman' -Controller 'podman' -RegistryNames @('docker.io', 'quay.io')
-        Set-JsonProperty -Object $settings -Name 'connections' -Value (@($settings.connections) + $podmanConn)
-    } else {
-        Ensure-ConnectionSettings -Conn $podmanConn -ApiBase 'http://d' -Program 'podman' -Controller 'podman'
-    }
-    Set-RegistryTrust -Settings $podmanConn.settings -Names @('docker.io', 'quay.io')
 
     if (-not ($settings.PSObject.Properties.Name -contains 'connector') -or $null -eq $settings.connector) {
         Set-JsonProperty -Object $settings -Name 'connector' -Value ([pscustomobject]@{})
     }
-    if (-not $settings.connector.default) {
-        Set-JsonProperty -Object $settings.connector -Name 'default' -Value 'host.docker.local'
+    Set-JsonProperty -Object $settings.connector -Name 'default' -Value 'system-default.docker'
+
+    if (-not ($settings.PSObject.Properties.Name -contains 'reconnect') -or $null -eq $settings.reconnect) {
+        Set-JsonProperty -Object $settings -Name 'reconnect' -Value (
+            [pscustomobject][ordered]@{
+                enabled = $true
+                initialMs = 1000
+                maxMs = 30000
+                factor = 2
+                maxRetries = 0
+            }
+        )
+    } else {
+        Set-JsonProperty -Object $settings.reconnect -Name 'enabled' -Value $true
     }
 
     Set-JsonProperty -Object $settings -Name 'registries' -Value $registries
