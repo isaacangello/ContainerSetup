@@ -17,7 +17,8 @@
     Help
 
 .PARAMETER Target
-  Usado por Uninstall. Valores: Docker, Podman, ContainerDesktop.
+  Usado por Uninstall. Valores: Docker, Podman, ContainerDesktop,
+  ContainerDesktopGitHub, ContainerDesktopStore.
 
 .PARAMETER ContainerDesktopSource
   Fonte do Container Desktop. GitHub e o padrao recomendado.
@@ -39,7 +40,7 @@ param(
     [ValidateSet('Gui', 'Check', 'Status', 'Docker', 'Podman', 'ContainerDesktop', 'Registries', 'Restart', 'Uninstall', 'Help')]
     [string]$Action = 'Gui',
 
-    [ValidateSet('Docker', 'Podman', 'ContainerDesktop')]
+    [ValidateSet('Docker', 'Podman', 'ContainerDesktop', 'ContainerDesktopGitHub', 'ContainerDesktopStore')]
     [string[]]$Target = @('Docker', 'Podman', 'ContainerDesktop'),
 
     [ValidateSet('GitHub', 'Store')]
@@ -406,6 +407,90 @@ function Get-ContainerDesktopLocalExe {
     return $null
 }
 
+function Get-ContainerDesktopArpRegistryPath {
+    return 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ContainerDesktopGitHub'
+}
+
+function Register-ContainerDesktopArpEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][string]$Exe
+    )
+
+    if (-not $PSCommandPath) { throw 'caminho do script nao identificado para o desinstalador' }
+
+    $verDir = Split-Path -Parent $Exe
+    $regPath = Get-ContainerDesktopArpRegistryPath
+
+    $sizeKb = 0
+    if (Test-Path $verDir) {
+        $sum = Get-ChildItem -LiteralPath $verDir -Recurse -File -ErrorAction SilentlyContinue |
+            Measure-Object -Property Length -Sum
+        if ($sum -and $sum.Sum) { $sizeKb = [int][math]::Ceiling($sum.Sum / 1KB) }
+    }
+
+    $uninstall = ('"powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action Uninstall -Target ContainerDesktopGitHub' -f $PSCommandPath)
+
+    if (Test-Path $regPath) {
+        Remove-Item -LiteralPath $regPath -Recurse -Force
+    }
+
+    New-Item -Path $regPath -Force | Out-Null
+    Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'Container Desktop (GitHub)' -Type String
+    Set-ItemProperty -Path $regPath -Name 'DisplayVersion' -Value $Version -Type String
+    Set-ItemProperty -Path $regPath -Name 'Publisher' -Value 'Ionut Stoica' -Type String
+    Set-ItemProperty -Path $regPath -Name 'DisplayIcon' -Value ($Exe + ',0') -Type String
+    Set-ItemProperty -Path $regPath -Name 'InstallLocation' -Value $verDir -Type String
+    Set-ItemProperty -Path $regPath -Name 'UninstallString' -Value $uninstall -Type String
+    Set-ItemProperty -Path $regPath -Name 'QuietUninstallString' -Value $uninstall -Type String
+    Set-ItemProperty -Path $regPath -Name 'EstimatedSize' -Value $sizeKb -Type DWord
+    Set-ItemProperty -Path $regPath -Name 'NoModify' -Value 1 -Type DWord
+    Set-ItemProperty -Path $regPath -Name 'NoRepair' -Value 1 -Type DWord
+
+    Write-Log "registro de desinstalacao criado no ARP: $regPath"
+}
+
+function Remove-ContainerDesktopArpEntry {
+    $regPath = Get-ContainerDesktopArpRegistryPath
+    if (Test-Path $regPath) {
+        Remove-Item -LiteralPath $regPath -Recurse -Force
+        Write-Log 'registro de desinstalacao removido do ARP'
+    }
+}
+
+function Uninstall-ContainerDesktopGitHub {
+    Stop-ContainerDesktopProcesses
+
+    if (Test-Path $VersionsDir) {
+        Remove-Item -LiteralPath $VersionsDir -Recurse -Force
+        Write-Log "removido: $VersionsDir"
+    }
+    if (Test-Path $CurrentMarker) {
+        Remove-Item -LiteralPath $CurrentMarker -Force
+    }
+    Remove-ContainerDesktopArpEntry
+}
+
+function Uninstall-ContainerDesktopStore {
+    if (Get-WingetPackage -Id '9MTG4QX6D3KS') {
+        try {
+            Uninstall-WingetPackage -Id '9MTG4QX6D3KS' -Source 'msstore' | Out-Null
+        } catch {
+            Write-Log 'aviso: winget nao removeu Container Desktop; tentando Remove-AppxPackage'
+            $pkg = Get-AppxPackage -Name 'IonutStoica.ContainerDesktop' -ErrorAction SilentlyContinue
+            if ($pkg) { $pkg | Remove-AppxPackage -ErrorAction SilentlyContinue }
+        }
+    } else {
+        Write-Log 'Container Desktop nao encontrado no winget'
+    }
+
+    $pkg = Get-AppxPackage -Name 'IonutStoica.ContainerDesktop' -ErrorAction SilentlyContinue
+    if ($pkg) {
+        $pkg | Remove-AppxPackage -ErrorAction SilentlyContinue
+        Write-Log 'Container Desktop da loja removido'
+    }
+}
+
 function Install-ContainerDesktopGitHub {
     $repo = 'iongion/container-desktop'
     $api = "https://api.github.com/repos/$repo/releases/latest"
@@ -431,7 +516,9 @@ function Install-ContainerDesktopGitHub {
     $current = Get-ContainerDesktopLocalVersion
     if ($current -ieq $version -and (Get-ContainerDesktopLocalExe)) {
         Write-Log "Container Desktop $version ja instalado"
-        return (Get-ContainerDesktopLocalExe)
+        $installedExe = Get-ContainerDesktopLocalExe
+        Register-ContainerDesktopArpEntry -Version $version -Exe $installedExe
+        return $installedExe
     }
 
     $tmp = Join-Path $env:TEMP ("container-desktop-$version-" + [Guid]::NewGuid().ToString('N'))
@@ -467,6 +554,7 @@ function Install-ContainerDesktopGitHub {
         Set-Content -LiteralPath $CurrentMarker -Value $version -Encoding ASCII
         $exe = Get-ContainerDesktopLocalExe
         if (-not $exe) { throw 'container-desktop.exe nao encontrada apos extracao' }
+        Register-ContainerDesktopArpEntry -Version $version -Exe $exe
         Write-Log "Container Desktop $version instalado"
         return $exe
     } finally {
@@ -922,25 +1010,8 @@ function Restart-ContainerEngines {
 }
 
 function Uninstall-ContainerDesktop {
-    if (Get-WingetPackage -Id '9MTG4QX6D3KS') {
-        try {
-            Uninstall-WingetPackage -Id '9MTG4QX6D3KS' -Source 'msstore' | Out-Null
-        } catch {
-            Write-Log 'aviso: winget nao removeu Container Desktop; tentando Remove-AppxPackage'
-            $pkg = Get-AppxPackage -Name 'IonutStoica.ContainerDesktop' -ErrorAction SilentlyContinue
-            if ($pkg) { $pkg | Remove-AppxPackage -ErrorAction SilentlyContinue }
-        }
-    } else {
-        Write-Log 'Container Desktop nao encontrado no winget'
-    }
-
-    if (Test-Path $VersionsDir) {
-        Remove-Item -LiteralPath $VersionsDir -Recurse -Force
-        Write-Log "removido: $VersionsDir"
-    }
-    if (Test-Path $CurrentMarker) {
-        Remove-Item -LiteralPath $CurrentMarker -Force
-    }
+    Uninstall-ContainerDesktopGitHub
+    Uninstall-ContainerDesktopStore
 }
 
 function Uninstall-Products {
@@ -972,6 +1043,16 @@ function Uninstall-Products {
                 }
             }
             Uninstall-WingetPackage -Id 'RedHat.Podman' | Out-Null
+        }
+
+        if ($t -ieq 'ContainerDesktopGitHub') {
+            Write-Log 'desinstalando Container Desktop do GitHub'
+            Uninstall-ContainerDesktopGitHub
+        }
+
+        if ($t -ieq 'ContainerDesktopStore') {
+            Write-Log 'desinstalando Container Desktop da loja'
+            Uninstall-ContainerDesktopStore
         }
 
         if ($t -ieq 'ContainerDesktop') {
@@ -1030,6 +1111,19 @@ function Get-ContainerStatus {
     if ($cdStore) { $cdStoreDetail = [string]$cdStore.Version }
     Add-Check 'Container Desktop loja' ([bool]$cdStore) $cdStoreDetail
 
+    $cdRegPath = Get-ContainerDesktopArpRegistryPath
+    $cdRegOk = Test-Path $cdRegPath
+    $cdRegDetail = 'sem registro no ARP'
+    if ($cdRegOk) {
+        $cdReg = Get-ItemProperty -Path $cdRegPath -ErrorAction SilentlyContinue
+        if ($cdReg -and $cdReg.DisplayVersion) {
+            $cdRegDetail = [string]$cdReg.DisplayVersion
+        } else {
+            $cdRegDetail = 'registrado'
+        }
+    }
+    Add-Check 'Container Desktop GitHub no ARP' $cdRegOk $cdRegDetail
+
     $dataDir = Get-ContainerDesktopUserDataDir
     Add-Check 'diretorio de dados Container Desktop' (Test-Path $dataDir) $dataDir
 
@@ -1066,6 +1160,8 @@ function Show-Help {
     Write-Log 'Uninstall            remove produtos selecionados em -Target'
     Write-Log 'Exemplo: .\ContainerSetup.ps1 -Action Registries'
     Write-Log 'Exemplo: .\ContainerSetup.ps1 -Action Uninstall -Target Docker'
+    Write-Log 'Exemplo: .\ContainerSetup.ps1 -Action Uninstall -Target ContainerDesktopStore'
+    Write-Log 'Exemplo: .\ContainerSetup.ps1 -Action Uninstall -Target ContainerDesktopGitHub'
 }
 
 # ---------- acoes de console ----------
@@ -1196,7 +1292,7 @@ if ($Action -eq 'Gui') {
     $grpUninstall = New-Object System.Windows.Forms.GroupBox
     $grpUninstall.Text = 'Desinstalar'
     $grpUninstall.Location = New-Object System.Drawing.Point(12, 170)
-    $grpUninstall.Size = New-Object System.Drawing.Size(860, 80)
+    $grpUninstall.Size = New-Object System.Drawing.Size(860, 110)
     $form.Controls.Add($grpUninstall)
 
     $chkDocker = New-Object System.Windows.Forms.CheckBox
@@ -1212,14 +1308,20 @@ if ($Action -eq 'Gui') {
     $grpUninstall.Controls.Add($chkPodman)
 
     $chkCd = New-Object System.Windows.Forms.CheckBox
-    $chkCd.Text = 'Container Desktop'
+    $chkCd.Text = 'Container Desktop GitHub'
     $chkCd.Location = New-Object System.Drawing.Point(352, 22)
     $chkCd.Size = New-Object System.Drawing.Size(180, 20)
     $grpUninstall.Controls.Add($chkCd)
 
+    $chkCdStore = New-Object System.Windows.Forms.CheckBox
+    $chkCdStore.Text = 'Container Desktop Loja'
+    $chkCdStore.Location = New-Object System.Drawing.Point(352, 44)
+    $chkCdStore.Size = New-Object System.Drawing.Size(180, 20)
+    $grpUninstall.Controls.Add($chkCdStore)
+
     $chkClearData = New-Object System.Windows.Forms.CheckBox
     $chkClearData.Text = 'Nao apagar dados de container nesta versao'
-    $chkClearData.Location = New-Object System.Drawing.Point(12, 46)
+    $chkClearData.Location = New-Object System.Drawing.Point(12, 70)
     $chkClearData.Size = New-Object System.Drawing.Size(420, 20)
     $chkClearData.Checked = $true
     $chkClearData.Enabled = $false
@@ -1321,7 +1423,8 @@ if ($Action -eq 'Gui') {
         $targets = @()
         if ($chkDocker.Checked) { $targets += 'Docker' }
         if ($chkPodman.Checked) { $targets += 'Podman' }
-        if ($chkCd.Checked) { $targets += 'ContainerDesktop' }
+        if ($chkCd.Checked) { $targets += 'ContainerDesktopGitHub' }
+        if ($chkCdStore.Checked) { $targets += 'ContainerDesktopStore' }
 
         if ($targets.Count -eq 0) {
             [System.Windows.Forms.MessageBox]::Show($form, 'Marque pelo menos um produto.', 'Desinstalar', 'OK', 'Warning') | Out-Null

@@ -90,6 +90,33 @@ C:\Codigos\ContainerSetup\tools\container-desktop\versions\<versao>
 C:\Codigos\ContainerSetup\tools\container-desktop\current.txt
 ```
 
+A versão do GitHub também cria um registro de desinstalação para aparecer em:
+
+```text
+Painel de Controle > Programas e Recursos
+Configurações > Aplicativos > Aplicativos e recursos
+```
+
+Nome exibido:
+
+```text
+Container Desktop (GitHub)
+```
+
+O desinstalador do ARP remove somente a versão do GitHub e o registro do ARP.
+
+Para remover a versão da Microsoft Store sem apagar a do GitHub:
+
+```powershell
+.\ContainerSetup.ps1 -Action Uninstall -Target ContainerDesktopStore
+```
+
+Para remover as duas versões do Container Desktop:
+
+```powershell
+.\ContainerSetup.ps1 -Action Uninstall -Target ContainerDesktop
+```
+
 Configuração do Container Desktop:
 
 ```text
