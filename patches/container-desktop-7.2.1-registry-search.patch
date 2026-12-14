@@ -1,0 +1,303 @@
+diff --git a/src/web-app/screens/Registry/SearchImagesDrawer.logic.test.ts b/src/web-app/screens/Registry/SearchImagesDrawer.logic.test.ts
+new file mode 100644
+index 0000000..027d5d5
+--- /dev/null
++++ b/src/web-app/screens/Registry/SearchImagesDrawer.logic.test.ts
+@@ -0,0 +1,52 @@
++import { describe, expect, it } from "vitest";
++
++import { ContainerEngine } from "@/container-client/types/engine";
++import type { Registry } from "@/container-client/types/registry";
++import { buildSearchableRegistries, type RegistryConnectionGroup } from "./SearchImagesDrawer.logic";
++
++const registry = (name: string, engines: ContainerEngine[], enabled = true): Registry => ({
++  id: name,
++  name,
++  created: "2026-01-01T00:00:00.000Z",
++  weight: 0,
++  enabled,
++  isRemovable: true,
++  isSystem: false,
++  engine: engines,
++});
++
++const group = (id: string, name: string, engine: ContainerEngine, registries: Registry[]): RegistryConnectionGroup => ({
++  connection: { id, name, engine },
++  registries,
++});
++
++describe("buildSearchableRegistries", () => {
++  it("keeps the connection that can search each registry", () => {
++    const dockerIo = registry("docker.io", [ContainerEngine.PODMAN, ContainerEngine.DOCKER]);
++    const quayIo = registry("quay.io", [ContainerEngine.PODMAN]);
++    const ghrcIo = registry("ghrc.io", [ContainerEngine.PODMAN]);
++
++    const result = buildSearchableRegistries([
++      group("system-default.docker", "System Docker", ContainerEngine.DOCKER, [dockerIo, quayIo]),
++      group("system-default.podman", "System Podman", ContainerEngine.PODMAN, [dockerIo, quayIo, ghrcIo]),
++    ]);
++
++    expect(result).toEqual([
++      { registry: dockerIo, connectionId: "system-default.docker", connectionName: "System Docker" },
++      { registry: quayIo, connectionId: "system-default.podman", connectionName: "System Podman" },
++      { registry: ghrcIo, connectionId: "system-default.podman", connectionName: "System Podman" },
++    ]);
++  });
++
++  it("does not expose disabled registries", () => {
++    const disabled = registry("disabled.example", [ContainerEngine.DOCKER], false);
++    const result = buildSearchableRegistries([group("docker", "Docker", ContainerEngine.DOCKER, [disabled])]);
++    expect(result).toEqual([]);
++  });
++
++  it("treats an empty engine list as compatible with every connection", () => {
++    const shared = registry("shared.example", []);
++    const result = buildSearchableRegistries([group("docker", "Docker", ContainerEngine.DOCKER, [shared])]);
++    expect(result).toEqual([{ registry: shared, connectionId: "docker", connectionName: "Docker" }]);
++  });
++});
+diff --git a/src/web-app/screens/Registry/SearchImagesDrawer.logic.ts b/src/web-app/screens/Registry/SearchImagesDrawer.logic.ts
+new file mode 100644
+index 0000000..4415aa3
+--- /dev/null
++++ b/src/web-app/screens/Registry/SearchImagesDrawer.logic.ts
+@@ -0,0 +1,54 @@
++import type { ConnectionRuntimeInfo } from "@/container-client/resourceSyncProtocol";
++import type { ContainerEngine } from "@/container-client/types/engine";
++import type { Registry } from "@/container-client/types/registry";
++
++export interface RegistryConnectionGroup {
++  connection: Pick<ConnectionRuntimeInfo, "id" | "name" | "engine">;
++  registries: Registry[];
++}
++
++export interface SearchableRegistry {
++  registry: Registry;
++  connectionId: string;
++  connectionName: string;
++}
++
++// A registry endpoint is only searchable through an engine that advertises support for it. The global
++// registries.json describes each endpoint with the engines that can use it (for example, quay.io is
++// Podman-only here because Docker's CLI search endpoint is restricted to Docker Hub).
++export function registrySupportsConnection(
++  registry: Registry,
++  connection: RegistryConnectionGroup["connection"],
++): boolean {
++  if (!registry.enabled) {
++    return false;
++  }
++  if (!registry.engine.length) {
++    return true;
++  }
++  return registry.engine.includes(connection.engine as ContainerEngine);
++}
++
++// Keep the connection that owns each searchable registry. The previous drawer flattened every group into
++// a registry-name map and then searched without a host, so the request could fall back to an unrelated
++// engine (or no engine at all) in the always-merged multi-connection workspace.
++export function buildSearchableRegistries(groups: RegistryConnectionGroup[]): SearchableRegistry[] {
++  const byName = new Map<string, SearchableRegistry>();
++
++  for (const group of groups) {
++    for (const registry of group.registries) {
++      if (!registrySupportsConnection(registry, group.connection)) {
++        continue;
++      }
++      if (!byName.has(registry.name)) {
++        byName.set(registry.name, {
++          registry,
++          connectionId: group.connection.id,
++          connectionName: group.connection.name,
++        });
++      }
++    }
++  }
++
++  return [...byName.values()];
++}
+diff --git a/src/web-app/screens/Registry/SearchImagesDrawer.tsx b/src/web-app/screens/Registry/SearchImagesDrawer.tsx
+index b5a60f5..58bd9f9 100644
+--- a/src/web-app/screens/Registry/SearchImagesDrawer.tsx
++++ b/src/web-app/screens/Registry/SearchImagesDrawer.tsx
+@@ -12,9 +12,10 @@ import {
+ import { IconNames } from "@blueprintjs/icons";
+ import { useMemo, useState } from "react";
+ 
+-import type { Registry, RegistrySearchResult } from "@/container-client/types/registry";
++import type { RegistrySearchResult } from "@/container-client/types/registry";
+ import { t } from "@/i18n";
+ import { useSearchRegistry } from "./queries";
++import { buildSearchableRegistries } from "./SearchImagesDrawer.logic";
+ import { SearchResultDrawer } from "./SearchResultDrawer";
+ import { useConnectionRegistryGroups } from "./trustQueries";
+ 
+@@ -22,28 +23,24 @@ import { useConnectionRegistryGroups } from "./trustQueries";
+ // by the generated image catalog) and the existing pull drawer, so it works end-to-end in mock.
+ export function SearchImagesDrawer({ onClose }: { onClose: () => void }) {
+   const { data: groups = [] } = useConnectionRegistryGroups();
+-  // Unique searchable registries across every connection (by name), so the user can pick where to search.
+-  const registries = useMemo(() => {
+-    const byName = new Map<string, Registry>();
+-    for (const group of groups) {
+-      for (const registry of group.registries) {
+-        if (!byName.has(registry.name)) {
+-          byName.set(registry.name, registry);
+-        }
+-      }
+-    }
+-    return [...byName.values()];
+-  }, [groups]);
++  // Unique searchable registries across every connection, retaining the owning connection so the
++  // search runs against the engine that can actually query the selected registry.
++  const registries = useMemo(() => buildSearchableRegistries(groups), [groups]);
+   const [registryName, setRegistryName] = useState("");
+   const [term, setTerm] = useState("");
+   const [selected, setSelected] = useState<RegistrySearchResult | undefined>();
+   const search = useSearchRegistry();
+   const results = search.data ?? [];
+-  const activeRegistry = registries.find((r) => r.name === registryName) ?? registries[0];
++  const activeRegistry = registries.find((item) => item.registry.name === registryName) ?? registries[0];
+ 
+   const runSearch = () => {
+     if (activeRegistry && term.trim()) {
+-      search.mutate({ term: term.trim(), registry: activeRegistry, filters: {} });
++      search.mutate({
++        term: term.trim(),
++        registry: activeRegistry.registry,
++        filters: {},
++        connectionId: activeRegistry.connectionId,
++      });
+     }
+   };
+ 
+@@ -59,13 +56,13 @@ export function SearchImagesDrawer({ onClose }: { onClose: () => void }) {
+       <div className="TrustPanelWrap SearchImagesWrap">
+         <div className="SearchImagesBar">
+           <HTMLSelect
+-            value={activeRegistry?.name ?? ""}
++            value={activeRegistry?.registry.name ?? ""}
+             onChange={(e) => setRegistryName(e.currentTarget.value)}
+             disabled={registries.length === 0}
+           >
+-            {registries.map((registry) => (
+-              <option key={registry.name} value={registry.name}>
+-                {registry.name}
++            {registries.map((item) => (
++              <option key={item.registry.name} value={item.registry.name}>
++                {item.registry.name}
+               </option>
+             ))}
+           </HTMLSelect>
+diff --git a/src/web-app/screens/Registry/queries.test.ts b/src/web-app/screens/Registry/queries.test.ts
+new file mode 100644
+index 0000000..73a2cd8
+--- /dev/null
++++ b/src/web-app/screens/Registry/queries.test.ts
+@@ -0,0 +1,75 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  resolveConnectionHost: vi.fn(),
++  searchRegistry: vi.fn(),
++  adapterHosts: [] as unknown[],
++}));
++
++vi.mock("@/web-app/domain/engineHost", () => ({
++  resolveConnectionHost: mocks.resolveConnectionHost,
++}));
++
++vi.mock("@/container-client/adapters/registries", () => ({
++  RegistriesAdapter: class {
++    constructor(host: unknown) {
++      mocks.adapterHosts.push(host);
++    }
++
++    searchRegistry(options: unknown) {
++      return mocks.searchRegistry(options);
++    }
++  },
++}));
++
++import type { Registry } from "@/container-client/types/registry";
++import { searchRegistryForConnection } from "./queries";
++
++const registry: Registry = {
++  id: "quay.io",
++  name: "quay.io",
++  created: "2026-01-01T00:00:00.000Z",
++  weight: 0,
++  enabled: true,
++  isRemovable: true,
++  isSystem: false,
++  engine: [],
++};
++
++describe("searchRegistryForConnection", () => {
++  beforeEach(() => {
++    mocks.resolveConnectionHost.mockReset();
++    mocks.searchRegistry.mockReset();
++    mocks.adapterHosts.length = 0;
++    mocks.searchRegistry.mockResolvedValue([]);
++  });
++
++  it("resolves the selected connection and passes its host to the registry adapter", async () => {
++    const host = { id: "system-default.podman" };
++    mocks.resolveConnectionHost.mockResolvedValue(host);
++
++    await searchRegistryForConnection({
++      term: "nginx",
++      registry,
++      filters: {},
++      connectionId: "system-default.podman",
++    });
++
++    expect(mocks.resolveConnectionHost).toHaveBeenCalledWith("system-default.podman");
++    expect(mocks.adapterHosts).toEqual([host]);
++    expect(mocks.searchRegistry).toHaveBeenCalledWith({ term: "nginx", registry, filters: {} });
++  });
++
++  it("fails clearly when the selected connection no longer exists", async () => {
++    mocks.resolveConnectionHost.mockResolvedValue(undefined);
++
++    await expect(
++      searchRegistryForConnection({
++        term: "nginx",
++        registry,
++        filters: {},
++        connectionId: "missing.connection",
++      }),
++    ).rejects.toThrow("No engine connection for missing.connection");
++  });
++});
+diff --git a/src/web-app/screens/Registry/queries.ts b/src/web-app/screens/Registry/queries.ts
+index 6a647b8..750942b 100644
+--- a/src/web-app/screens/Registry/queries.ts
++++ b/src/web-app/screens/Registry/queries.ts
+@@ -39,9 +39,25 @@ export const useRemoveRegistry = (connId: string) => {
+ };
+ 
+ // Search is user-triggered with a term — a mutation returning the results (not a cached resource).
++// The connection id is required because the global Search images drawer can display registries from
++// several running engines at once; searching without that context falls back to an unrelated active
++// host (or no host at all) in the always-merged multi-connection workspace.
++export interface RegistrySearchRequest extends RegistrySearchOptions {
++  connectionId: string;
++}
++
++export async function searchRegistryForConnection(opts: RegistrySearchRequest) {
++  const host = await resolveConnectionHost(opts.connectionId);
++  if (!host) {
++    throw new Error(`No engine connection for ${opts.connectionId}`);
++  }
++  const searchOptions = { term: opts.term, registry: opts.registry, filters: opts.filters };
++  return new RegistriesAdapter(host).searchRegistry(searchOptions);
++}
++
+ export const useSearchRegistry = () =>
+   useMutation({
+-    mutationFn: (opts: RegistrySearchOptions) => new RegistriesAdapter().searchRegistry(opts),
++    mutationFn: (opts: RegistrySearchRequest) => searchRegistryForConnection(opts),
+   });
+ 
+ export const usePullFromRegistry = (connId: string) => {

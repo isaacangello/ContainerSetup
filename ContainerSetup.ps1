@@ -58,6 +58,19 @@ $ToolsDir = Join-Path $AppDir 'tools\container-desktop'
 $VersionsDir = Join-Path $ToolsDir 'versions'
 $CurrentMarker = Join-Path $ToolsDir 'current.txt'
 
+# Workaround temporario para a issue upstream #292. Enquanto a issue estiver
+# aberta, o instalador usa esta build local corrigida; ao ser encerrada pelo
+# mantenedor, volta automaticamente para a release oficial.
+$ContainerDesktopOfficialRepo = 'iongion/container-desktop'
+$ContainerDesktopPatchRepo = 'isaacangello/container-desktop'
+$ContainerDesktopPatchTag = 'registry-search-fix-7.2.1'
+$ContainerDesktopPatchVersion = '7.2.1-patched'
+$ContainerDesktopPatchAsset = 'container-desktop-x64-7.2.1-patched.zip'
+$ContainerDesktopPatchShaAsset = 'container-desktop-x64-7.2.1-patched.zip.sha256'
+$ContainerDesktopPatchZipSha256 = '6596fcb4474d52b2fa4bb9243b384953a81b780c044e19bb66e76de2c8017c6a'
+$ContainerDesktopPatchExeSha256 = '77882f23e449b0b9182c8bfa07d5017aee32f3704250e5ae7c1b89af119970d7'
+$ContainerDesktopPatchIssue = 292
+
 # ---------- logging ----------
 function Initialize-LogFile {
     if (-not (Test-Path $LogDir)) {
@@ -436,7 +449,11 @@ function Register-ContainerDesktopArpEntry {
     }
 
     New-Item -Path $regPath -Force | Out-Null
-    Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'Container Desktop (GitHub)' -Type String
+    $displayName = 'Container Desktop (GitHub)'
+    if ($Version -match '-patched$') {
+        $displayName = "Container Desktop (GitHub, local build $Version)"
+    }
+    Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value $displayName -Type String
     Set-ItemProperty -Path $regPath -Name 'DisplayVersion' -Value $Version -Type String
     Set-ItemProperty -Path $regPath -Name 'Publisher' -Value 'Ionut Stoica' -Type String
     Set-ItemProperty -Path $regPath -Name 'DisplayIcon' -Value ($Exe + ',0') -Type String
@@ -491,9 +508,154 @@ function Uninstall-ContainerDesktopStore {
     }
 }
 
-function Install-ContainerDesktopGitHub {
-    $repo = 'iongion/container-desktop'
-    $api = "https://api.github.com/repos/$repo/releases/latest"
+function Install-ContainerDesktopBundle {
+    param(
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [Parameter(Mandatory = $true)][string]$AssetName,
+        [string]$ShaAssetName,
+        [Parameter(Mandatory = $true)][string]$TargetVersion,
+        [string]$ExpectedSha256
+    )
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls12
+    $api = "https://api.github.com/repos/$Repo/releases/tags/$Tag"
+    Write-Log "consultando release: $api"
+    $release = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ContainerSetup' }
+
+    $asset = $release.assets | Where-Object { $_.name -ieq $AssetName } | Select-Object -First 1
+    if (-not $asset) { throw "asset nao encontrado na release: $AssetName" }
+
+    $shaAsset = $null
+    if ($ShaAssetName) {
+        $shaAsset = $release.assets | Where-Object { $_.name -ieq $ShaAssetName } | Select-Object -First 1
+    }
+
+    $tmp = Join-Path $env:TEMP ("container-desktop-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+    try {
+        $zip = Join-Path $tmp $AssetName
+        Write-Log "baixando $AssetName"
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
+
+        $expected = ''
+        if ($ExpectedSha256) { $expected = $ExpectedSha256.ToLowerInvariant() }
+        if ($shaAsset) {
+            $shaFile = Join-Path $tmp $ShaAssetName
+            Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -UseBasicParsing
+            $assetExpected = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            if ($expected -and $assetExpected -ne $expected) {
+                throw "SHA256 publicado diverge do esperado. Esperado=$expected Publicado=$assetExpected"
+            }
+            if (-not $expected) { $expected = $assetExpected }
+        } elseif (-not $expected) {
+            throw "asset .sha256 nao encontrado: $ShaAssetName"
+        }
+
+        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($expected -ne $actual) {
+            throw "SHA256 nao confere. Esperado=$expected Atual=$actual"
+        }
+        Write-Log "SHA256 validado: $actual"
+
+        $verDir = Join-Path $VersionsDir $TargetVersion
+        if (Test-Path $verDir) {
+            Remove-Item -LiteralPath $verDir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $verDir -Force | Out-Null
+
+        Write-Log "extraindo para $verDir"
+        Expand-Archive -LiteralPath $zip -DestinationPath $verDir -Force
+
+        $exe = Get-ChildItem -LiteralPath $verDir -Recurse -Filter 'container-desktop.exe' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $exe) { throw 'container-desktop.exe nao encontrada apos extracao' }
+
+        return [pscustomobject]@{
+            Directory = $verDir
+            Exe = $exe.FullName
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-UsePatchedContainerDesktop {
+    if ($env:CONTAINER_DESKTOP_FORCE_PATCHED -eq '1') {
+        Write-Log 'build corrigida forcada por CONTAINER_DESKTOP_FORCE_PATCHED=1'
+        return $true
+    }
+    if ($env:CONTAINER_DESKTOP_FORCE_OFFICIAL -eq '1') {
+        Write-Log 'release oficial forcada por CONTAINER_DESKTOP_FORCE_OFFICIAL=1'
+        return $false
+    }
+
+    $api = "https://api.github.com/repos/$ContainerDesktopOfficialRepo/issues/$ContainerDesktopPatchIssue"
+    try {
+        $issue = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ContainerSetup' }
+        $state = ([string]$issue.state).ToLowerInvariant()
+        Write-Log "issue upstream #${ContainerDesktopPatchIssue}: $state"
+        if ($state -eq 'closed') {
+            Write-Log 'correcao oficial concluida; usando a release oficial'
+            return $false
+        }
+    } catch {
+        Write-Log "aviso: nao foi possivel consultar a issue #$ContainerDesktopPatchIssue; mantendo workaround corrigido"
+    }
+
+    Write-Log "usando build corrigida temporaria $ContainerDesktopPatchVersion ate o upstream corrigir a issue"
+    return $true
+}
+
+function Install-ContainerDesktopPatched {
+    $current = Get-ContainerDesktopLocalVersion
+    if ($current -ieq $ContainerDesktopPatchVersion) {
+        $installedExe = Get-ContainerDesktopLocalExe
+        if ($installedExe) {
+            $exeHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($exeHash -eq $ContainerDesktopPatchExeSha256) {
+                Write-Log "Container Desktop $ContainerDesktopPatchVersion ja instalado"
+                $officialDir = Join-Path $VersionsDir '7.2.1'
+                if (Test-Path $officialDir) {
+                    Remove-Item -LiteralPath $officialDir -Recurse -Force
+                    Write-Log "removida a 7.2.1 oficial substituida: $officialDir"
+                }
+                Register-ContainerDesktopArpEntry -Version $current -Exe $installedExe
+                return $installedExe
+            }
+            Write-Log "build corrigida local divergente; sera reinstalada"
+        }
+    }
+
+    $bundle = Install-ContainerDesktopBundle `
+        -Repo $ContainerDesktopPatchRepo `
+        -Tag $ContainerDesktopPatchTag `
+        -AssetName $ContainerDesktopPatchAsset `
+        -ShaAssetName $ContainerDesktopPatchShaAsset `
+        -TargetVersion $ContainerDesktopPatchVersion `
+        -ExpectedSha256 $ContainerDesktopPatchZipSha256
+
+    $exeHash = (Get-FileHash -LiteralPath $bundle.Exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($exeHash -ne $ContainerDesktopPatchExeSha256) {
+        throw "SHA256 da build corrigida nao confere. Esperado=$ContainerDesktopPatchExeSha256 Atual=$exeHash"
+    }
+
+    Set-Content -LiteralPath $CurrentMarker -Value $ContainerDesktopPatchVersion -Encoding ASCII
+    Register-ContainerDesktopArpEntry -Version $ContainerDesktopPatchVersion -Exe $bundle.Exe
+
+    $officialDir = Join-Path $VersionsDir '7.2.1'
+    if (Test-Path $officialDir) {
+        Remove-Item -LiteralPath $officialDir -Recurse -Force
+        Write-Log "removida a 7.2.1 oficial substituida: $officialDir"
+    }
+
+    Write-Log "Container Desktop $ContainerDesktopPatchVersion (build corrigida temporaria) instalado"
+    return $bundle.Exe
+}
+
+function Install-ContainerDesktopOfficial {
+    $api = "https://api.github.com/repos/$ContainerDesktopOfficialRepo/releases/latest"
     Write-Log "consultando release mais recente: $api"
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls12
@@ -504,62 +666,52 @@ function Install-ContainerDesktopGitHub {
 
     $arch = 'x64'
     if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { $arch = 'arm64' }
-
     $assetName = "container-desktop-$arch-$version.zip"
     $shaName = "$assetName.sha256"
-
-    $asset = $release.assets | Where-Object { $_.name -ieq $assetName } | Select-Object -First 1
-    if (-not $asset) { throw "asset nao encontrada na release: $assetName" }
-
-    $shaAsset = $release.assets | Where-Object { $_.name -ieq $shaName } | Select-Object -First 1
 
     $current = Get-ContainerDesktopLocalVersion
     if ($current -ieq $version -and (Get-ContainerDesktopLocalExe)) {
         Write-Log "Container Desktop $version ja instalado"
         $installedExe = Get-ContainerDesktopLocalExe
+        $patchedDir = Join-Path $VersionsDir $ContainerDesktopPatchVersion
+        if (Test-Path $patchedDir) {
+            Remove-Item -LiteralPath $patchedDir -Recurse -Force
+            Write-Log "removida a build corrigida temporaria: $patchedDir"
+        }
         Register-ContainerDesktopArpEntry -Version $version -Exe $installedExe
         return $installedExe
     }
 
-    $tmp = Join-Path $env:TEMP ("container-desktop-$version-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    $bundle = Install-ContainerDesktopBundle `
+        -Repo $ContainerDesktopOfficialRepo `
+        -Tag $version `
+        -AssetName $assetName `
+        -ShaAssetName $shaName `
+        -TargetVersion $version
 
-    try {
-        $zip = Join-Path $tmp $assetName
-        Write-Log "baixando $assetName"
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
+    Set-Content -LiteralPath $CurrentMarker -Value $version -Encoding ASCII
+    Register-ContainerDesktopArpEntry -Version $version -Exe $bundle.Exe
 
-        if ($shaAsset) {
-            $shaFile = Join-Path $tmp $shaName
-            Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -UseBasicParsing
-            $expected = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($expected -ne $actual) {
-                throw "SHA256 nao confere. Esperado=$expected Atual=$actual"
-            }
-            Write-Log 'SHA256 validado'
-        } else {
-            Write-Log 'aviso: asset .sha256 nao encontrada; seguindo sem validacao'
-        }
-
-        $verDir = Join-Path $VersionsDir $version
-        if (Test-Path $verDir) {
-            Remove-Item -LiteralPath $verDir -Recurse -Force
-        }
-        New-Item -ItemType Directory -Path $verDir -Force | Out-Null
-
-        Write-Log "extraindo para $verDir"
-        Expand-Archive -LiteralPath $zip -DestinationPath $verDir -Force
-
-        Set-Content -LiteralPath $CurrentMarker -Value $version -Encoding ASCII
-        $exe = Get-ContainerDesktopLocalExe
-        if (-not $exe) { throw 'container-desktop.exe nao encontrada apos extracao' }
-        Register-ContainerDesktopArpEntry -Version $version -Exe $exe
-        Write-Log "Container Desktop $version instalado"
-        return $exe
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    $patchedDir = Join-Path $VersionsDir $ContainerDesktopPatchVersion
+    if (Test-Path $patchedDir) {
+        Remove-Item -LiteralPath $patchedDir -Recurse -Force
+        Write-Log "removida a build corrigida temporaria: $patchedDir"
     }
+
+    Write-Log "Container Desktop $version oficial instalado"
+    return $bundle.Exe
+}
+
+function Install-ContainerDesktopGitHub {
+    if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') {
+        Write-Log 'a build corrigida temporaria e x64; usando a release oficial no ARM64'
+        return (Install-ContainerDesktopOfficial)
+    }
+
+    if (Test-UsePatchedContainerDesktop) {
+        return (Install-ContainerDesktopPatched)
+    }
+    return (Install-ContainerDesktopOfficial)
 }
 
 function Install-ContainerDesktopStore {
@@ -572,12 +724,15 @@ function Install-ContainerDesktopStore {
 
 function Install-ContainerDesktopAction {
     if ($ContainerDesktopSource -ieq 'Store') {
+        Stop-ContainerDesktopProcesses
         Install-ContainerDesktopStore | Out-Null
         return
     }
 
-    $exe = Install-ContainerDesktopGitHub
+    # Feche a versao anterior antes de trocar/excluir a pasta: no Windows, o
+    # executavel em uso bloqueia a remocao do arquivo.
     Stop-ContainerDesktopProcesses
+    $exe = Install-ContainerDesktopGitHub
     Write-Log "abrindo Container Desktop: $exe"
     Start-Process -FilePath $exe
 }
@@ -652,6 +807,47 @@ function Write-TextNoBom {
     )
 
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Write-PodmanSearchRegistries {
+    param(
+        [string[]]$Names = @('docker.io', 'ghrc.io', 'quay.io'),
+        [string]$Stamp = (Get-Date -Format 'yyyyMMdd-HHmmss')
+    )
+
+    $podman = Get-PodmanPath
+    if (-not $podman) {
+        Write-Log 'aviso: podman.exe nao encontrado; registries.conf do Podman machine nao foi alterado'
+        return $false
+    }
+
+    $line = ('unqualified-search-registries = ["' + (($Names -join '", "')) + '"]')
+    Write-Log "configurando registries.conf no Podman machine: $line"
+
+    # Encode o TOML para evitar que as aspas internas sejam removidas pelas
+    # camadas de argumentos entre PowerShell, Podman e o shell remoto.
+    $content = $line + "`n"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($content))
+    $sh = "mkdir -p `$HOME/.config/containers; if [ -f `$HOME/.config/containers/registries.conf ]; then cp `$HOME/.config/containers/registries.conf `$HOME/.config/containers/registries.conf.bak-$Stamp; fi; printf %s $encoded | base64 -d > `$HOME/.config/containers/registries.conf"
+
+    # podman machine ssh reconstrói o comando remoto sem preservar ArgumentList como
+    # argv. Passe o shell script inteiro como um único comando; usar `sh -c <script>`
+    # faz o Podman remoto executar apenas `sh -c mkdir` e perde o restante da linha.
+    $r = Invoke-Native $podman @('machine', 'ssh', '--', $sh) 'podman-registries'
+    if ($r.Code -ne 0) {
+        Write-Log "aviso: falha ao escrever registries.conf no Podman machine. Codigo $($r.Code)"
+        return $false
+    }
+
+    $verifySh = 'cat $HOME/.config/containers/registries.conf'
+    $v = Invoke-Native $podman @('machine', 'ssh', '--', $verifySh) 'podman-registries'
+    if ($v.Code -eq 0 -and $v.Text -and $v.Text.Trim() -eq $line) {
+        Write-Log 'registries.conf do Podman machine validado'
+        return $true
+    }
+
+    Write-Log 'aviso: nao foi possivel validar registries.conf no Podman machine'
+    return $false
 }
 
 function Add-RegistryItem {
@@ -866,11 +1062,12 @@ function Set-RegistriesConfiguration {
     }
 
     $registries = Add-RegistryItem -List $registries -Name 'docker.io' -Engines @('podman', 'docker', 'container') -Weight 1000
-    $registries = Add-RegistryItem -List $registries -Name 'quay.io' -Engines @('podman') -Weight 0
+    $registries = Add-RegistryItem -List $registries -Name 'quay.io' -Engines @('podman') -Weight 900
+    $registries = Add-RegistryItem -List $registries -Name 'ghrc.io' -Engines @('podman') -Weight 800
 
     Backup-JsonFile -Path $registriesPath -Stamp $stamp
     Write-TextNoBom -Path $registriesPath -Text (ConvertTo-JsonArrayText -Items $registries)
-    Write-Log "registries.json configurado: docker.io, quay.io"
+    Write-Log "registries.json configurado: docker.io, quay.io, ghrc.io"
 
     # user-settings.json - conexoes Docker e Podman.
     $settingsPath = Join-Path $dataDir 'user-settings.json'
@@ -891,6 +1088,20 @@ foreach ($old in @($settings.connections)) {
                 Set-JsonProperty -Object $old.settings.api -Name 'autoReconnect' -Value $false
             }
         }
+    }
+
+    $oldDockerConn = @($settings.connections) |
+        Where-Object { $_.id -ieq 'host.docker.local' } |
+        Select-Object -First 1
+    if ($oldDockerConn -and $oldDockerConn.settings) {
+        Set-RegistryTrust -Settings $oldDockerConn.settings -Names @('docker.io')
+    }
+
+    $oldPodmanConn = @($settings.connections) |
+        Where-Object { $_.id -ieq 'host.podman.local' } |
+        Select-Object -First 1
+    if ($oldPodmanConn -and $oldPodmanConn.settings) {
+        Set-RegistryTrust -Settings $oldPodmanConn.settings -Names @('docker.io', 'quay.io', 'ghrc.io')
     }
 
     if (-not ($settings.PSObject.Properties.Name -contains 'connector') -or $null -eq $settings.connector) {
@@ -926,6 +1137,11 @@ foreach ($old in @($settings.connections)) {
     } catch {
         throw 'falha ao validar JSON gerado'
     }
+
+    $podmanRegistriesOk = Write-PodmanSearchRegistries -Stamp $stamp
+    if (-not $podmanRegistriesOk) {
+        throw 'nao foi possivel configurar e validar registries.conf no Podman machine'
+    }
 }
 
 function Test-RegistriesSearch {
@@ -935,10 +1151,10 @@ function Test-RegistriesSearch {
     if ($docker) {
         $r = Invoke-Native 'docker.exe' @('search', '--format', 'json', '--limit', '1', 'alpine') 'docker-search'
         if ($r.Code -eq 0 -and $r.Text -match '"Name"') {
-            Write-Log 'busca Docker OK'
+            Write-Log 'busca Docker Hub via Docker OK'
         } else {
             $ok = $false
-            Write-Log 'busca Docker falhou'
+            Write-Log 'busca Docker Hub via Docker falhou'
         }
     } else {
         $ok = $false
@@ -946,17 +1162,29 @@ function Test-RegistriesSearch {
     }
 
     $podman = Get-PodmanPath
-    if ($podman) {
-        $r = Invoke-Native $podman @('search', 'docker.io/alpine', '--limit', '1', '--format', 'json') 'podman-search'
-        if ($r.Code -eq 0 -and $r.Text -match '"Name"') {
-            Write-Log 'busca Podman OK'
-        } else {
-            $ok = $false
-            Write-Log 'busca Podman falhou'
-        }
-    } else {
+    if (-not $podman) {
         $ok = $false
         Write-Log 'podman.exe nao encontrado'
+        return $ok
+    }
+
+    $podmanRegistries = @(
+        @{ Name = 'docker.io'; Critical = $true },
+        @{ Name = 'quay.io'; Critical = $true },
+        @{ Name = 'ghrc.io'; Critical = $false }
+    )
+
+    foreach ($item in $podmanRegistries) {
+        $registry = "$($item.Name)/alpine"
+        $r = Invoke-Native $podman @('search', $registry, '--limit', '1', '--format', 'json') 'podman-search'
+        if ($r.Code -eq 0 -and $r.Text -match '"Name"') {
+            Write-Log "busca Podman em $($item.Name) OK"
+        } elseif ($item.Critical) {
+            $ok = $false
+            Write-Log "busca Podman em $($item.Name) falhou"
+        } else {
+            Write-Log "aviso: busca Podman em $($item.Name) falhou; registro mantido igual ao Linux"
+        }
     }
 
     return $ok
