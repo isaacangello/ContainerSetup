@@ -48,10 +48,20 @@ A ação `Registries` faz o fluxo completo:
 1. instala/atualiza Docker CLI;
 2. registra e inicia o serviço Docker;
 3. instala/atualiza Podman e inicia a máquina Podman;
-4. instala a build corrigida temporária enquanto a issue `#292` estiver aberta, ou a release oficial depois que ela for encerrada;
+4. instala a build corrigida temporária enquanto a issue `#292` estiver aberta; após o encerramento da issue, só volta à oficial quando existir uma release oficial posterior à `7.2.1`;
 5. fecha o Container Desktop, configura a área **Registries** e reabre o app;
-6. grava `registries.conf` no Podman machine, fazendo backup do arquivo anterior;
-7. testa busca de imagens no Docker e no Podman.
+6. atualiza `registries.conf` no Podman machine por *read-modify-write*, preservando as demais opções e criando backup;
+7. testa busca qualificada e não qualificada no Docker/Podman e o acesso real ao GHCR.
+
+## Recuperação do Docker CLI
+
+Se o `winget` mostrar `Docker.DockerCLI` como instalado, mas `docker.exe` ou `dockerd.exe` estiverem ausentes, o pacote portable está incompleto. Repare-o em um PowerShell **não administrativo**; o `winget` rejeita reinstalar pacotes de usuário a partir de um processo administrativo:
+
+```powershell
+winget install --exact --id Docker.DockerCLI --force --accept-package-agreements --accept-source-agreements
+```
+
+Depois execute novamente a ação desejada do `ContainerSetup.ps1`. A instalação do Container Desktop não é removida nem modificada por esse reparo.
 
 ## Área Registries
 
@@ -72,10 +82,10 @@ O script prepara as conexões e os registries padrão:
 ```text
 docker.io
 quay.io
-ghrc.io
+ghcr.io
 ```
 
-Registries já existentes, como `docker_reg`, são preservados, assim como as propriedades dos JSONs que não são alteradas por esta ação.
+Registries já existentes, como `docker_reg`, são preservados, assim como as propriedades dos JSONs que não são alteradas por esta ação. O nome incorreto `ghrc.io`, usado em uma configuração anterior, é removido durante a migração para `ghcr.io`.
 
 Credenciais de registry não são salvas pelo script.
 
@@ -91,26 +101,28 @@ Passos:
 2. Conecte `System Docker` e `System Podman`;
 3. Vá para `Images`;
 4. Clique em `Search online`;
-5. Escolha `docker.io`, `quay.io` ou `ghrc.io`;
+5. Escolha `docker.io` ou `quay.io` para pesquisar no catálogo;
 6. Digite a imagem e clique em `Search`.
+
+O `ghcr.io` fica configurado para acesso e pull de imagens conhecidas, mas não deve ser usado como origem da busca de catálogo: o GHCR não expõe esse endpoint publicamente.
 
 Observação: o script não cria mais conexões duplicadas `Docker Engine` e `Podman Engine`, porque elas podem esgotar as instâncias do named pipe e travar a interface.
 
-A lista de registries replica a configuração do CachyOS:
+A lista de registries usada pelo Podman é:
 
 ```text
 docker.io
-ghrc.io
+ghcr.io
 quay.io
 ```
 
 O Podman machine recebe `~/.config/containers/registries.conf` com:
 
 ```toml
-unqualified-search-registries = ["docker.io", "ghrc.io", "quay.io"]
+unqualified-search-registries = ["docker.io", "ghcr.io", "quay.io"]
 ```
 
-Observação: `ghrc.io` é mantido exatamente como no CachyOS. A grafia oficial do registry do GitHub é `ghcr.io`; por isso, a consulta a `ghrc.io` pode retornar `404`. Essa falha gera somente um aviso e não invalida os demais registries.
+O `ghcr.io` é o endereço oficial do GitHub Container Registry. O acesso para consultar e puxar imagens funciona, mas o GHCR não oferece um catálogo público compatível com `podman search`; por isso, a busca na interface pode não listar imagens do GHCR. Essa limitação gera somente um aviso e não invalida Docker Hub ou Quay.io.
 
 ## Onde o script grava
 
@@ -161,11 +173,13 @@ Configuração do Container Desktop:
 %APPDATA%\container-desktop\user-settings.json
 ```
 
-O script faz backup `.bak-AAAAMMDD-HHMMSS` antes de alterar esses JSON. No Podman machine, o arquivo anterior fica preservado como:
+O script faz backup `.bak-AAAAMMDD-HHMMSS` antes de alterar esses JSON e restaura os arquivos anteriores se alguma etapa falhar. No Podman machine, o arquivo anterior fica preservado como:
 
 ```text
 ~/.config/containers/registries.conf.bak-AAAAMMDD-HHMMSS
 ```
+
+A alteração do `registries.conf` é atômica e modifica somente `unqualified-search-registries`. Tabelas `[[registry]]`, mirrors, aliases, policies, credential helpers e outras opções existentes são preservadas.
 
 ## Container Desktop
 
@@ -197,6 +211,13 @@ Enquanto a issue upstream estiver **aberta**, o script instala automaticamente e
 
 - <https://github.com/isaacangello/container-desktop/releases/tag/registry-search-fix-7.2.1>
 
+A release é uma **prerelease** temporária e pode ser movida pelo mantenedor do fork. O executável é um binário de teste local e não está assinado digitalmente; a confiança no artefato é baseada nos hashes fixados abaixo e no commit exato do código:
+
+```text
+Base upstream: tag 7.2.1 (commit 829e932)
+Commit do patch: 6cf90e9d4ab59bf42cab0f5aca8e664ad6dc7524
+```
+
 A instalação valida o SHA256 do ZIP e do executável:
 
 ```text
@@ -210,7 +231,9 @@ A pasta ativa fica identificada como build local corrigida:
 tools/container-desktop/versions/7.2.1-patched
 ```
 
-A 7.2.1 oficial não é mantida lado a lado. Quando a issue `#292` for encerrada pelo mantenedor, a próxima execução do script passa a instalar a release oficial mais recente e remove a build temporária automaticamente.
+O download é extraído em uma pasta de staging, validado e só então substitui a versão ativa; `current.txt` é atualizado depois da troca. Uma falha de download, extração ou hash mantém a versão anterior funcional.
+
+A 7.2.1 oficial não é mantida lado a lado. Quando a issue `#292` for encerrada como concluída **e** existir uma release oficial posterior à `7.2.1`, a próxima execução do script instala essa release e remove a build temporária. Se a issue for encerrada sem uma nova release corrigida, a build temporária é mantida para não reintroduzir o defeito. Em ARM64, não existe build corrigida temporária; o script usa a release oficial e registra esse limite no log.
 
 Para casos de teste, o comportamento pode ser forçado por variável de ambiente:
 

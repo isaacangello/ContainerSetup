@@ -99,7 +99,8 @@ function Invoke-Native {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
         [string[]]$Arguments = @(),
-        [string]$Label = 'cmd'
+        [string]$Label = 'cmd',
+        [switch]$Quiet
     )
 
     $tmp = Join-Path $env:TEMP ("container-setup-" + [Guid]::NewGuid().ToString('N') + ".log")
@@ -128,7 +129,7 @@ function Invoke-Native {
         if (-not $s.Trim()) { continue }
         if ($s -match '^\s*\+') { continue }
         if ($s -match 'CategoryInfo|FullyQualifiedErrorId|At line|No such host is known|Uma operacao de soquete') { continue }
-        Write-Log "[$Label] $s"
+        if (-not $Quiet) { Write-Log "[$Label] $s" }
     }
 
     return [pscustomobject]@{
@@ -136,6 +137,53 @@ function Invoke-Native {
         Output = $out
         Text = (($out -join "`n"))
     }
+}
+
+function Invoke-PodmanMachineSshRaw {
+    param(
+        [Parameter(Mandatory = $true)][string]$Podman,
+        [Parameter(Mandatory = $true)][string]$Command
+    )
+
+    $token = [Guid]::NewGuid().ToString('N')
+    $cmdPath = Join-Path $env:TEMP ("container-setup-podman-$token.cmd")
+    $stdoutPath = Join-Path $env:TEMP ("container-setup-podman-$token.out")
+    $stderrPath = Join-Path $env:TEMP ("container-setup-podman-$token.err")
+    try {
+        # O cmd redireciona a saida antes de ela passar pelo formatador do
+        # PowerShell 5.1, que pode inserir quebras em linhas Base64 longas.
+        $cmdText = "@echo off`r`n`"$Podman`" machine ssh -- `"$Command`" > `"$stdoutPath`" 2> `"$stderrPath`"`r`nexit /b %errorlevel%`r`n"
+        [IO.File]::WriteAllText($cmdPath, $cmdText, (New-Object Text.UTF8Encoding($false)))
+        & cmd.exe /d /c $cmdPath | Out-Null
+        $code = $LASTEXITCODE
+        $stdout = ''
+        $stderr = ''
+        if (Test-Path $stdoutPath) { $stdout = [IO.File]::ReadAllText($stdoutPath) }
+        if (Test-Path $stderrPath) { $stderr = [IO.File]::ReadAllText($stderrPath) }
+        return [pscustomobject]@{
+            Code = $code
+            Text = $stdout
+            Error = $stderr
+        }
+    } finally {
+        Remove-Item -LiteralPath $cmdPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stdoutPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-GitHubHeaders {
+    $headers = @{ 'User-Agent' = 'ContainerSetup' }
+    $gh = Get-Command gh.exe -ErrorAction SilentlyContinue
+    if ($gh) {
+        try {
+            $token = (& $gh.Source auth token 2>$null | Select-Object -First 1)
+            if ($token -and ([string]$token).Trim()) {
+                $headers.Authorization = 'Bearer ' + ([string]$token).Trim()
+            }
+        } catch {}
+    }
+    return $headers
 }
 
 function Get-WingetExe {
@@ -232,6 +280,14 @@ function Get-DockerCliPath {
     if ($c) { return $c.Source }
     $link = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\docker.exe'
     if (Test-Path $link) { return $link }
+
+    $pkgRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path $pkgRoot) {
+        $found = Get-ChildItem -LiteralPath $pkgRoot -Recurse -Filter 'docker.exe' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
     return $null
 }
 
@@ -324,7 +380,10 @@ function Install-DockerAction {
 
     Install-WingetPackage -Id 'Docker.DockerCLI' | Out-Null
     $dockerCli = Get-DockerCliPath
-    if (-not $dockerCli) { throw 'docker.exe nao encontrado apos instalacao' }
+    $dockerd = Get-DockerdPath
+    if (-not $dockerCli -or -not $dockerd) {
+        throw 'Docker CLI/Engine incompleto. Repare o pacote winget em um PowerShell NAO administrativo com: winget install --exact --id Docker.DockerCLI --force; depois execute esta acao novamente.'
+    }
 
     Register-DockerService
     Remove-ObsoleteDockerWslTask
@@ -418,6 +477,12 @@ function Get-ContainerDesktopLocalExe {
         Select-Object -First 1
     if ($found) { return $found.FullName }
     return $null
+}
+
+function Test-ContainerDesktopArm64 {
+    if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { return $true }
+    if ($env:PROCESSOR_ARCHITEW6432 -match 'ARM64') { return $true }
+    return $false
 }
 
 function Get-ContainerDesktopArpRegistryPath {
@@ -515,20 +580,17 @@ function Install-ContainerDesktopBundle {
         [Parameter(Mandatory = $true)][string]$AssetName,
         [string]$ShaAssetName,
         [Parameter(Mandatory = $true)][string]$TargetVersion,
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+        [string]$ExpectedExeSha256
     )
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls12
-    $api = "https://api.github.com/repos/$Repo/releases/tags/$Tag"
-    Write-Log "consultando release: $api"
-    $release = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ContainerSetup' }
-
-    $asset = $release.assets | Where-Object { $_.name -ieq $AssetName } | Select-Object -First 1
-    if (-not $asset) { throw "asset nao encontrado na release: $AssetName" }
-
-    $shaAsset = $null
+    # URLs de assets sao deterministicas e nao consomem o limite da API do
+    # GitHub. O checksum continua sendo conferido contra o sidecar publicado.
+    $assetUrl = "https://github.com/$Repo/releases/download/$Tag/$AssetName"
+    $shaAssetUrl = $null
     if ($ShaAssetName) {
-        $shaAsset = $release.assets | Where-Object { $_.name -ieq $ShaAssetName } | Select-Object -First 1
+        $shaAssetUrl = "https://github.com/$Repo/releases/download/$Tag/$ShaAssetName"
     }
 
     $tmp = Join-Path $env:TEMP ("container-desktop-" + [Guid]::NewGuid().ToString('N'))
@@ -537,13 +599,13 @@ function Install-ContainerDesktopBundle {
     try {
         $zip = Join-Path $tmp $AssetName
         Write-Log "baixando $AssetName"
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
+        Invoke-WebRequest -Uri $assetUrl -OutFile $zip -UseBasicParsing
 
         $expected = ''
         if ($ExpectedSha256) { $expected = $ExpectedSha256.ToLowerInvariant() }
-        if ($shaAsset) {
+        if ($shaAssetUrl) {
             $shaFile = Join-Path $tmp $ShaAssetName
-            Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaFile -UseBasicParsing
+            Invoke-WebRequest -Uri $shaAssetUrl -OutFile $shaFile -UseBasicParsing
             $assetExpected = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
             if ($expected -and $assetExpected -ne $expected) {
                 throw "SHA256 publicado diverge do esperado. Esperado=$expected Publicado=$assetExpected"
@@ -559,22 +621,58 @@ function Install-ContainerDesktopBundle {
         }
         Write-Log "SHA256 validado: $actual"
 
-        $verDir = Join-Path $VersionsDir $TargetVersion
-        if (Test-Path $verDir) {
-            Remove-Item -LiteralPath $verDir -Recurse -Force
+        if (-not (Test-Path $VersionsDir)) {
+            New-Item -ItemType Directory -Path $VersionsDir -Force | Out-Null
         }
-        New-Item -ItemType Directory -Path $verDir -Force | Out-Null
+        $verDir = Join-Path $VersionsDir $TargetVersion
+        $token = [Guid]::NewGuid().ToString('N')
+        $stageDir = Join-Path $VersionsDir (".staging-$TargetVersion-$token")
+        $previousDir = Join-Path $VersionsDir (".previous-$TargetVersion-$token")
 
-        Write-Log "extraindo para $verDir"
-        Expand-Archive -LiteralPath $zip -DestinationPath $verDir -Force
+        try {
+            Write-Log "extraindo para staging: $stageDir"
+            Expand-Archive -LiteralPath $zip -DestinationPath $stageDir -Force
 
-        $exe = Get-ChildItem -LiteralPath $verDir -Recurse -Filter 'container-desktop.exe' -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if (-not $exe) { throw 'container-desktop.exe nao encontrada apos extracao' }
+            $exe = Get-ChildItem -LiteralPath $stageDir -Recurse -Filter 'container-desktop.exe' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if (-not $exe) { throw 'container-desktop.exe nao encontrada apos extracao' }
 
-        return [pscustomobject]@{
-            Directory = $verDir
-            Exe = $exe.FullName
+            if ($ExpectedExeSha256) {
+                $exeHash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                $expectedExe = $ExpectedExeSha256.ToLowerInvariant()
+                if ($exeHash -ne $expectedExe) {
+                    throw "SHA256 do executavel nao confere. Esperado=$expectedExe Atual=$exeHash"
+                }
+            }
+
+            $hadPrevious = $false
+            if (Test-Path $verDir) {
+                Move-Item -LiteralPath $verDir -Destination $previousDir
+                $hadPrevious = $true
+            }
+            try {
+                Move-Item -LiteralPath $stageDir -Destination $verDir
+            } catch {
+                if ($hadPrevious -and (Test-Path $previousDir)) {
+                    Move-Item -LiteralPath $previousDir -Destination $verDir
+                }
+                throw
+            }
+            if ($hadPrevious) {
+                Remove-Item -LiteralPath $previousDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            $installedExe = Get-ChildItem -LiteralPath $verDir -Recurse -Filter 'container-desktop.exe' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            return [pscustomobject]@{
+                Directory = $verDir
+                Exe = $installedExe.FullName
+            }
+        } finally {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $verDir) {
+                Remove-Item -LiteralPath $previousDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -593,11 +691,32 @@ function Test-UsePatchedContainerDesktop {
 
     $api = "https://api.github.com/repos/$ContainerDesktopOfficialRepo/issues/$ContainerDesktopPatchIssue"
     try {
-        $issue = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ContainerSetup' }
+        $issue = Invoke-RestMethod -Uri $api -Headers (Get-GitHubHeaders)
         $state = ([string]$issue.state).ToLowerInvariant()
+        $reason = ([string]$issue.state_reason).ToLowerInvariant()
         Write-Log "issue upstream #${ContainerDesktopPatchIssue}: $state"
         if ($state -eq 'closed') {
-            Write-Log 'correcao oficial concluida; usando a release oficial'
+            if ($reason -and $reason -ne 'completed') {
+                Write-Log "issue upstream encerrada como '$reason'; mantendo a build corrigida"
+                return $true
+            }
+
+            $releaseApi = "https://api.github.com/repos/$ContainerDesktopOfficialRepo/releases/latest"
+            $release = Invoke-RestMethod -Uri $releaseApi -Headers (Get-GitHubHeaders)
+            $officialVersion = ([string]$release.tag_name).TrimStart('v')
+            $knownBrokenVersion = '7.2.1'
+            try {
+                $hasNewerRelease = ([version]$officialVersion -gt [version]$knownBrokenVersion)
+            } catch {
+                $hasNewerRelease = $false
+            }
+
+            if (-not $hasNewerRelease) {
+                Write-Log "issue encerrada, mas a release oficial atual ainda e $knownBrokenVersion; mantendo a build corrigida"
+                return $true
+            }
+
+            Write-Log "release oficial corrigida disponivel: $officialVersion; usando a release oficial"
             return $false
         }
     } catch {
@@ -634,7 +753,8 @@ function Install-ContainerDesktopPatched {
         -AssetName $ContainerDesktopPatchAsset `
         -ShaAssetName $ContainerDesktopPatchShaAsset `
         -TargetVersion $ContainerDesktopPatchVersion `
-        -ExpectedSha256 $ContainerDesktopPatchZipSha256
+        -ExpectedSha256 $ContainerDesktopPatchZipSha256 `
+        -ExpectedExeSha256 $ContainerDesktopPatchExeSha256
 
     $exeHash = (Get-FileHash -LiteralPath $bundle.Exe -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($exeHash -ne $ContainerDesktopPatchExeSha256) {
@@ -659,13 +779,13 @@ function Install-ContainerDesktopOfficial {
     Write-Log "consultando release mais recente: $api"
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls12
-    $release = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'ContainerSetup' }
+    $release = Invoke-RestMethod -Uri $api -Headers (Get-GitHubHeaders)
 
     if (-not $release.tag_name) { throw 'release do GitHub sem tag_name' }
     $version = [string]$release.tag_name
 
     $arch = 'x64'
-    if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { $arch = 'arm64' }
+    if (Test-ContainerDesktopArm64) { $arch = 'arm64' }
     $assetName = "container-desktop-$arch-$version.zip"
     $shaName = "$assetName.sha256"
 
@@ -703,8 +823,8 @@ function Install-ContainerDesktopOfficial {
 }
 
 function Install-ContainerDesktopGitHub {
-    if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') {
-        Write-Log 'a build corrigida temporaria e x64; usando a release oficial no ARM64'
+    if (Test-ContainerDesktopArm64) {
+        Write-Log 'a build corrigida temporaria e x64; usando a release oficial no ARM64 ate existir build corrigida ARM64'
         return (Install-ContainerDesktopOfficial)
     }
 
@@ -749,9 +869,12 @@ function Backup-JsonFile {
     )
 
     if (Test-Path $Path) {
-        Copy-Item -LiteralPath $Path -Destination "$Path.bak-$Stamp" -Force
-        Write-Log "backup criado: $Path.bak-$Stamp"
+        $backupPath = "$Path.bak-$Stamp"
+        Copy-Item -LiteralPath $Path -Destination $backupPath -Force
+        Write-Log "backup criado: $backupPath"
+        return $backupPath
     }
+    return $null
 }
 
 function Get-FileJson {
@@ -809,45 +932,267 @@ function Write-TextNoBom {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
 }
 
+function Get-TomlBracketDelta {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    $delta = 0
+    $inString = $false
+    $escaped = $false
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($inString) {
+            if ($escaped) {
+                $escaped = $false
+            } elseif ($ch -eq '\') {
+                $escaped = $true
+            } elseif ($ch -eq '"') {
+                $inString = $false
+            }
+            continue
+        }
+
+        if ($ch -eq '"') {
+            $inString = $true
+        } elseif ($ch -eq '#') {
+            break
+        } elseif ($ch -eq '[') {
+            $delta++
+        } elseif ($ch -eq ']') {
+            $delta--
+        }
+    }
+    return $delta
+}
+
+function ConvertFrom-TomlStringList {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    $values = @()
+    $current = ''
+    $inString = $false
+    $escaped = $false
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($inString) {
+            if ($escaped) {
+                $current += $ch
+                $escaped = $false
+            } elseif ($ch -eq '\') {
+                $escaped = $true
+            } elseif ($ch -eq '"') {
+                $inString = $false
+                $values += $current
+                $current = ''
+            } else {
+                $current += $ch
+            }
+            continue
+        }
+
+        if ($ch -eq '"') {
+            $inString = $true
+            $current = ''
+        } elseif ($ch -eq '#') {
+            break
+        }
+    }
+    return @($values)
+}
+
+function Update-PodmanSearchRegistriesText {
+    param(
+        [AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string[]]$Names,
+        [string[]]$RemoveNames = @()
+    )
+
+    $newline = if ($Text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $hadTrailingNewline = $Text.EndsWith("`n")
+    $lines = @()
+    if ($Text.Trim()) {
+        $lines = @([regex]::Split($Text, "`r?`n"))
+        if ($hadTrailingNewline -and $lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+            $lines = @($lines[0..($lines.Count - 2)])
+        }
+    }
+
+    $result = @()
+    $insertAt = $null
+    $topLevel = $true
+    $found = $false
+    $i = 0
+    while ($i -lt $lines.Count) {
+        $line = [string]$lines[$i]
+        if ($line -match '^\s*\[') {
+            if ($null -eq $insertAt) { $insertAt = $result.Count }
+            $topLevel = $false
+        }
+
+        if ($topLevel -and $line -match '^\s*unqualified-search-registries\s*=') {
+            if ($found) { throw 'registries.conf possui duplicatas de unqualified-search-registries' }
+            $found = $true
+
+            $combined = $line
+            $depth = Get-TomlBracketDelta -Text $line
+            $lastLine = $i
+            while ($depth -gt 0 -and $lastLine + 1 -lt $lines.Count) {
+                $lastLine++
+                $combined += "`n" + [string]$lines[$lastLine]
+                $depth += Get-TomlBracketDelta -Text ([string]$lines[$lastLine])
+            }
+            if ($depth -ne 0) { throw 'registries.conf possui array unqualified-search-registries malformado' }
+
+            $existing = @(ConvertFrom-TomlStringList -Text $combined)
+            $managed = @{}
+            foreach ($name in $Names) { $managed[$name.ToLowerInvariant()] = $true }
+            $removed = @{}
+            foreach ($name in $RemoveNames) { $removed[$name.ToLowerInvariant()] = $true }
+
+            $preserved = @($existing | Where-Object {
+                -not $managed.ContainsKey(([string]$_).ToLowerInvariant()) -and
+                -not $removed.ContainsKey(([string]$_).ToLowerInvariant())
+            })
+            $merged = @($preserved) + @($Names)
+            $escaped = @($merged | ForEach-Object { ([string]$_).Replace('\', '\\').Replace('"', '\"') })
+            $canonical = 'unqualified-search-registries = ["' + ($escaped -join '", "') + '"]'
+            $result += $canonical
+            $i = $lastLine + 1
+            continue
+        }
+
+        $result += $line
+        $i++
+    }
+
+    if (-not $found) {
+        if ($null -eq $insertAt) { $insertAt = $result.Count }
+        $canonical = 'unqualified-search-registries = ["' + (($Names | ForEach-Object { ([string]$_).Replace('\', '\\').Replace('"', '\"') }) -join '", "') + '"]'
+        $before = @()
+        $after = @()
+        if ($insertAt -gt 0) { $before = @($result[0..($insertAt - 1)]) }
+        if ($insertAt -lt $result.Count) { $after = @($result[$insertAt..($result.Count - 1)]) }
+        $result = @($before) + @($canonical) + @($after)
+    }
+
+    $output = $result -join $newline
+    if ($hadTrailingNewline -or -not $Text.Trim()) { $output += $newline }
+    return $output
+}
+
 function Write-PodmanSearchRegistries {
     param(
-        [string[]]$Names = @('docker.io', 'ghrc.io', 'quay.io'),
+        [string[]]$Names = @('docker.io', 'ghcr.io', 'quay.io'),
+        [string[]]$RemoveNames = @('ghrc.io'),
         [string]$Stamp = (Get-Date -Format 'yyyyMMdd-HHmmss')
     )
 
     $podman = Get-PodmanPath
     if (-not $podman) {
-        Write-Log 'aviso: podman.exe nao encontrado; registries.conf do Podman machine nao foi alterado'
-        return $false
+        throw 'podman.exe nao encontrado; registries.conf do Podman machine nao foi alterado'
     }
 
-    $line = ('unqualified-search-registries = ["' + (($Names -join '", "')) + '"]')
+    $readSh = 'if [ -f $HOME/.config/containers/registries.conf ]; then printf FILE:; base64 -w 0 $HOME/.config/containers/registries.conf; else printf MISSING:; fi'
+    $read = Invoke-PodmanMachineSshRaw -Podman $podman -Command $readSh
+    if ($read.Code -ne 0) { throw "falha ao ler registries.conf do Podman machine. Codigo $($read.Code)" }
+
+    $readPayload = (([string]$read.Text) -replace '\s', '')
+    $hadExistingFile = $readPayload.StartsWith('FILE:')
+    $existingText = ''
+    if ($hadExistingFile) {
+        $encodedExisting = $readPayload.Substring(5)
+        try {
+            $existingText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedExisting))
+        } catch {
+            throw 'registries.conf do Podman machine esta corrompido; nenhuma alteracao foi aplicada'
+        }
+    } elseif (-not $readPayload.StartsWith('MISSING:')) {
+        throw 'resposta inesperada ao ler registries.conf do Podman machine; nenhuma alteracao foi aplicada'
+    }
+
+    $updatedText = Update-PodmanSearchRegistriesText -Text $existingText -Names $Names -RemoveNames $RemoveNames
+    $line = (($updatedText -split "`r?`n") | Where-Object { $_ -match '^\s*unqualified-search-registries\s*=' } | Select-Object -First 1)
     Write-Log "configurando registries.conf no Podman machine: $line"
 
-    # Encode o TOML para evitar que as aspas internas sejam removidas pelas
-    # camadas de argumentos entre PowerShell, Podman e o shell remoto.
-    $content = $line + "`n"
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($content))
-    $sh = "mkdir -p `$HOME/.config/containers; if [ -f `$HOME/.config/containers/registries.conf ]; then cp `$HOME/.config/containers/registries.conf `$HOME/.config/containers/registries.conf.bak-$Stamp; fi; printf %s $encoded | base64 -d > `$HOME/.config/containers/registries.conf"
+    $contentBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($updatedText))
+    $remoteScript = @'
+set -eu
+dir="$HOME/.config/containers"
+file="$dir/registries.conf"
+backup="$dir/registries.conf.bak-__STAMP__"
+tmp="$dir/registries.conf.tmp.__TOKEN__"
+mkdir -p "$dir"
+if [ -f "$file" ]; then
+    cp -- "$file" "$backup"
+    test -f "$backup"
+fi
+printf %s '__CONTENT__' | base64 -d > "$tmp"
+if [ -f "$file" ]; then
+    chmod --reference="$file" "$tmp"
+else
+    chmod 600 "$tmp"
+fi
+mv -f -- "$tmp" "$file"
+'@
+    $remoteScript = $remoteScript.Replace('__STAMP__', $Stamp).Replace('__TOKEN__', ([Guid]::NewGuid().ToString('N'))).Replace('__CONTENT__', $contentBase64)
+    $scriptBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($remoteScript))
+    $writeSh = "printf %s $scriptBase64 | base64 -d | sh"
 
-    # podman machine ssh reconstrói o comando remoto sem preservar ArgumentList como
-    # argv. Passe o shell script inteiro como um único comando; usar `sh -c <script>`
-    # faz o Podman remoto executar apenas `sh -c mkdir` e perde o restante da linha.
-    $r = Invoke-Native $podman @('machine', 'ssh', '--', $sh) 'podman-registries'
-    if ($r.Code -ne 0) {
-        Write-Log "aviso: falha ao escrever registries.conf no Podman machine. Codigo $($r.Code)"
-        return $false
+    $backupRemote = '$HOME/.config/containers/registries.conf.bak-' + $Stamp
+    $write = Invoke-Native $podman @('machine', 'ssh', '--', $writeSh) 'podman-registries' -Quiet
+    if ($write.Code -ne 0) {
+        if ($hadExistingFile) {
+            $restoreSh = "if [ -f $backupRemote ]; then cp -- $backupRemote `$HOME/.config/containers/registries.conf; fi"
+        } else {
+            $restoreSh = 'rm -f $HOME/.config/containers/registries.conf'
+        }
+        Invoke-Native $podman @('machine', 'ssh', '--', $restoreSh) 'podman-registries-rollback' | Out-Null
+        throw "falha ao escrever registries.conf no Podman machine. Codigo $($write.Code)"
     }
 
-    $verifySh = 'cat $HOME/.config/containers/registries.conf'
-    $v = Invoke-Native $podman @('machine', 'ssh', '--', $verifySh) 'podman-registries'
-    if ($v.Code -eq 0 -and $v.Text -and $v.Text.Trim() -eq $line) {
-        Write-Log 'registries.conf do Podman machine validado'
-        return $true
+    $verify = Invoke-PodmanMachineSshRaw -Podman $podman -Command $readSh
+    if ($verify.Code -ne 0) {
+        if ($hadExistingFile) {
+            $restoreSh = "if [ -f $backupRemote ]; then cp -- $backupRemote `$HOME/.config/containers/registries.conf; fi"
+        } else {
+            $restoreSh = 'rm -f $HOME/.config/containers/registries.conf'
+        }
+        Invoke-Native $podman @('machine', 'ssh', '--', $restoreSh) 'podman-registries-rollback' | Out-Null
+        throw 'nao foi possivel validar registries.conf do Podman machine; arquivo anterior restaurado'
     }
 
-    Write-Log 'aviso: nao foi possivel validar registries.conf no Podman machine'
-    return $false
+    $verifyPayload = (([string]$verify.Text) -replace '\s', '')
+    $verifiedText = ''
+    if ($verifyPayload.StartsWith('FILE:')) {
+        try {
+            $verifiedText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($verifyPayload.Substring(5)))
+        } catch {
+            $verifiedText = ''
+        }
+    }
+    if (-not $verifiedText.Contains($line)) {
+        if ($hadExistingFile) {
+            $restoreSh = "if [ -f $backupRemote ]; then cp -- $backupRemote `$HOME/.config/containers/registries.conf; fi"
+        } else {
+            $restoreSh = 'rm -f $HOME/.config/containers/registries.conf'
+        }
+        Invoke-Native $podman @('machine', 'ssh', '--', $restoreSh) 'podman-registries-rollback' | Out-Null
+        throw 'validacao do registries.conf falhou; arquivo anterior restaurado'
+    }
+
+    # `podman info` faz o engine ler e validar o registries.conf efetivo.
+    $podmanInfo = Invoke-Native $podman @('info') 'podman-info' -Quiet
+    if ($podmanInfo.Code -ne 0) {
+        if ($hadExistingFile) {
+            $restoreSh = "if [ -f $backupRemote ]; then cp -- $backupRemote `$HOME/.config/containers/registries.conf; fi"
+        } else {
+            $restoreSh = 'rm -f $HOME/.config/containers/registries.conf'
+        }
+        Invoke-Native $podman @('machine', 'ssh', '--', $restoreSh) 'podman-registries-rollback' | Out-Null
+        throw 'o Podman rejeitou o registries.conf atualizado; arquivo anterior restaurado'
+    }
+
+    Write-Log 'registries.conf do Podman machine validado; demais configuracoes preservadas'
+    return $true
 }
 
 function Add-RegistryItem {
@@ -885,6 +1230,54 @@ function Add-RegistryItem {
     return (@($items) + $new)
 }
 
+function Expand-RegistryItems {
+    param($Items)
+
+    $expanded = @()
+    foreach ($item in @($Items)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [System.Array]) {
+            foreach ($nested in $item) {
+                if ($null -ne $nested) { $expanded += $nested }
+            }
+        } else {
+            $expanded += $item
+        }
+    }
+    return @($expanded)
+}
+
+function Merge-RegistryItems {
+    param(
+        [array]$Primary,
+        [array]$Secondary,
+        [string[]]$RemoveNames = @()
+    )
+
+    $merged = @()
+    $positions = @{}
+    $removed = @{}
+    foreach ($name in $RemoveNames) { $removed[$name.ToLowerInvariant()] = $true }
+
+    foreach ($source in @($Primary, $Secondary)) {
+        foreach ($item in @(Expand-RegistryItems -Items $source)) {
+            $name = [string]$item.name
+            if (-not $name) { continue }
+            if ($removed.ContainsKey($name.ToLowerInvariant())) { continue }
+            $key = $name.ToLowerInvariant()
+            if ($positions.ContainsKey($key)) {
+                # A primeira fonte (registries.json) e a fonte de verdade; a
+                # segunda apenas adiciona entradas que existem somente nela.
+                continue
+            } else {
+                $positions[$key] = $merged.Count
+                $merged += $item
+            }
+        }
+    }
+    return @($merged)
+}
+
 function New-RegistryTrustEntry {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -902,7 +1295,8 @@ function New-RegistryTrustEntry {
 function Set-RegistryTrust {
     param(
         [Parameter(Mandatory = $true)]$Settings,
-        [Parameter(Mandatory = $true)][string[]]$Names
+        [Parameter(Mandatory = $true)][string[]]$Names,
+        [string[]]$RemoveNames = @()
     )
 
     if (-not ($Settings.PSObject.Properties.Name -contains 'registries')) {
@@ -923,6 +1317,10 @@ function Set-RegistryTrust {
             Set-JsonProperty -Object $entry -Name 'order' -Value 1000
             Set-JsonProperty -Object $entry -Name 'enabled' -Value $true
         }
+    }
+
+    foreach ($removeName in $RemoveNames) {
+        $list = @($list | Where-Object { $_.name -ine $removeName })
     }
 
     Set-JsonProperty -Object $Settings -Name 'registries' -Value $list
@@ -1054,24 +1452,45 @@ function Set-RegistriesConfiguration {
         $raw = Get-Content -LiteralPath $registriesPath -Raw
         if ($raw -and $raw.Trim()) {
             try {
-                $registries = @(ConvertFrom-Json $raw)
+                $parsedRegistries = ConvertFrom-Json $raw
+                # No Windows PowerShell 5.1, ConvertFrom-Json devolve o array JSON
+                # como um unico array aninhado. Enumerar com foreach mantém cada
+                # registry como um item separado para os filtros abaixo.
+                foreach ($registryItem in $parsedRegistries) {
+                    $registries += $registryItem
+                }
             } catch {
                 throw "registries.json invalido: $registriesPath"
             }
         }
     }
 
+    # Remove o nome incorreto anterior sem alterar os demais registries.
+    $registries = @($registries | Where-Object { $_.name -ine 'ghrc.io' })
+    Write-Log ("registries apos migracao: " + ((@($registries) | ForEach-Object { $_.name }) -join ', '))
     $registries = Add-RegistryItem -List $registries -Name 'docker.io' -Engines @('podman', 'docker', 'container') -Weight 1000
     $registries = Add-RegistryItem -List $registries -Name 'quay.io' -Engines @('podman') -Weight 900
-    $registries = Add-RegistryItem -List $registries -Name 'ghrc.io' -Engines @('podman') -Weight 800
-
-    Backup-JsonFile -Path $registriesPath -Stamp $stamp
-    Write-TextNoBom -Path $registriesPath -Text (ConvertTo-JsonArrayText -Items $registries)
-    Write-Log "registries.json configurado: docker.io, quay.io, ghrc.io"
+    $registries = Add-RegistryItem -List $registries -Name 'ghcr.io' -Engines @('podman') -Weight 800
 
     # user-settings.json - conexoes Docker e Podman.
     $settingsPath = Join-Path $dataDir 'user-settings.json'
     $settings = Get-FileJson -Path $settingsPath -Default '{}'
+
+    # Preserve registries existentes somente em user-settings.json sem
+    # sobrescrever as entradas carregadas de registries.json.
+    $settingsRegistries = @()
+    if (($settings.PSObject.Properties.Name -contains 'registries') -and $null -ne $settings.registries) {
+        $settingsRegistries = @(Expand-RegistryItems -Items $settings.registries)
+    }
+    $registries = @(Merge-RegistryItems -Primary $registries -Secondary $settingsRegistries -RemoveNames @('ghrc.io'))
+
+    # Faça backups dos dois JSONs antes da primeira escrita.
+    $registriesBackup = Backup-JsonFile -Path $registriesPath -Stamp $stamp
+    $settingsBackup = Backup-JsonFile -Path $settingsPath -Stamp $stamp
+
+    try {
+        Write-TextNoBom -Path $registriesPath -Text (ConvertTo-JsonArrayText -Items $registries)
+        Write-Log "registries.json configurado: docker.io, quay.io, ghcr.io"
 
     if (-not ($settings.PSObject.Properties.Name -contains 'connections') -or $null -eq $settings.connections) {
         Set-JsonProperty -Object $settings -Name 'connections' -Value @()
@@ -1094,14 +1513,14 @@ foreach ($old in @($settings.connections)) {
         Where-Object { $_.id -ieq 'host.docker.local' } |
         Select-Object -First 1
     if ($oldDockerConn -and $oldDockerConn.settings) {
-        Set-RegistryTrust -Settings $oldDockerConn.settings -Names @('docker.io')
+        Set-RegistryTrust -Settings $oldDockerConn.settings -Names @('docker.io') -RemoveNames @('ghrc.io')
     }
 
     $oldPodmanConn = @($settings.connections) |
         Where-Object { $_.id -ieq 'host.podman.local' } |
         Select-Object -First 1
     if ($oldPodmanConn -and $oldPodmanConn.settings) {
-        Set-RegistryTrust -Settings $oldPodmanConn.settings -Names @('docker.io', 'quay.io', 'ghrc.io')
+        Set-RegistryTrust -Settings $oldPodmanConn.settings -Names @('docker.io', 'quay.io', 'ghcr.io') -RemoveNames @('ghrc.io')
     }
 
     if (-not ($settings.PSObject.Properties.Name -contains 'connector') -or $null -eq $settings.connector) {
@@ -1125,7 +1544,6 @@ foreach ($old in @($settings.connections)) {
 
     Set-JsonProperty -Object $settings -Name 'registries' -Value $registries
 
-    Backup-JsonFile -Path $settingsPath -Stamp $stamp
     $settingsJson = $settings | ConvertTo-Json -Depth 30
     Write-TextNoBom -Path $settingsPath -Text $settingsJson
     Write-Log "user-settings.json configurado com conexoes Docker e Podman"
@@ -1141,6 +1559,20 @@ foreach ($old in @($settings.connections)) {
     $podmanRegistriesOk = Write-PodmanSearchRegistries -Stamp $stamp
     if (-not $podmanRegistriesOk) {
         throw 'nao foi possivel configurar e validar registries.conf no Podman machine'
+    }
+    } catch {
+        if ($settingsBackup -and (Test-Path $settingsBackup)) {
+            Copy-Item -LiteralPath $settingsBackup -Destination $settingsPath -Force
+        } elseif (Test-Path $settingsPath) {
+            Remove-Item -LiteralPath $settingsPath -Force
+        }
+        if ($registriesBackup -and (Test-Path $registriesBackup)) {
+            Copy-Item -LiteralPath $registriesBackup -Destination $registriesPath -Force
+        } elseif (Test-Path $registriesPath) {
+            Remove-Item -LiteralPath $registriesPath -Force
+        }
+        Write-Log 'erro ao aplicar registries; JSONs anteriores restaurados'
+        throw
     }
 }
 
@@ -1168,10 +1600,27 @@ function Test-RegistriesSearch {
         return $ok
     }
 
+    # O GHCR permite consultar/puxar imagens, mas nao expoe o catalogo publico
+    # usado pelo comando `search`. Valide o acesso real ao registry separadamente.
+    $ghcrManifest = Invoke-Native $podman @('manifest', 'inspect', 'ghcr.io/actions/actions-runner') 'podman-ghcr-manifest' -Quiet
+    if ($ghcrManifest.Code -eq 0) {
+        Write-Log 'acesso ao registry ghcr.io OK (manifest consultado)'
+    } else {
+        Write-Log 'aviso: nao foi possivel consultar um manifest publico no ghcr.io'
+    }
+
+    $unqualified = Invoke-Native $podman @('search', 'alpine', '--limit', '1', '--format', 'json') 'podman-unqualified-search'
+    if ($unqualified.Code -eq 0 -and $unqualified.Text -match '"Name"') {
+        Write-Log 'busca Podman sem namespace usando unqualified-search-registries OK'
+    } else {
+        $ok = $false
+        Write-Log 'busca Podman sem namespace usando unqualified-search-registries falhou'
+    }
+
     $podmanRegistries = @(
         @{ Name = 'docker.io'; Critical = $true },
         @{ Name = 'quay.io'; Critical = $true },
-        @{ Name = 'ghrc.io'; Critical = $false }
+        @{ Name = 'ghcr.io'; Critical = $false }
     )
 
     foreach ($item in $podmanRegistries) {
@@ -1183,7 +1632,7 @@ function Test-RegistriesSearch {
             $ok = $false
             Write-Log "busca Podman em $($item.Name) falhou"
         } else {
-            Write-Log "aviso: busca Podman em $($item.Name) falhou; registro mantido igual ao Linux"
+            Write-Log "aviso: catalogo publico do $($item.Name) nao suportado; acesso ao registry permanece valido"
         }
     }
 
@@ -1191,17 +1640,21 @@ function Test-RegistriesSearch {
 }
 
 function Install-RegistriesAction {
-    Install-DockerAction
-    Install-PodmanAction
-    Install-ContainerDesktopAction
-    Set-RegistriesConfiguration
-    $cdExe = Get-ContainerDesktopLocalExe
-    if ($cdExe) {
-        Write-Log "reabrindo Container Desktop: $cdExe"
-        Start-Process -FilePath $cdExe
-    }
-    if (-not (Test-RegistriesSearch)) {
-        Write-Log 'aviso: busca de imagens nao passou no teste; revise Docker/Podman/conexoes'
+    try {
+        Install-DockerAction
+        Install-PodmanAction
+        Install-ContainerDesktopAction
+        Set-RegistriesConfiguration
+        if (-not (Test-RegistriesSearch)) {
+            Write-Log 'aviso: busca de imagens nao passou no teste; revise Docker/Podman/conexoes'
+        }
+    } finally {
+        $cdExe = Get-ContainerDesktopLocalExe
+        $running = @(Get-Process -Name 'container-desktop' -ErrorAction SilentlyContinue).Count -gt 0
+        if ($cdExe -and -not $running) {
+            Write-Log "reabrindo Container Desktop: $cdExe"
+            Start-Process -FilePath $cdExe
+        }
     }
 }
 
