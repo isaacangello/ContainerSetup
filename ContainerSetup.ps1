@@ -416,6 +416,186 @@ function Get-PodmanMachines {
     return $names
 }
 
+function Get-PodmanMachineApiState {
+    param(
+        [Parameter(Mandatory = $true)][string]$Podman,
+        [Parameter(Mandatory = $true)][string]$Machine
+    )
+
+    $r = Invoke-Native $Podman @('machine', 'inspect', $Machine) 'podman-machine-inspect' -Quiet
+    if ($r.Code -ne 0) {
+        return [pscustomobject]@{
+            Machine = $Machine
+            Available = $false
+            Running = $false
+            PipePath = ''
+            PipePresent = $false
+            ProxyRunning = $false
+            SocketPath = ''
+            Detail = "nao foi possivel inspecionar a maquina $Machine"
+        }
+    }
+
+    $machineInfo = $null
+    try {
+        $parsed = ConvertFrom-Json -InputObject $r.Text
+        foreach ($item in $parsed) {
+            if ($item -and ([string]$item.Name -ieq $Machine)) {
+                $machineInfo = $item
+                break
+            }
+        }
+    } catch {
+        $machineInfo = $null
+    }
+
+    if (-not $machineInfo) {
+        return [pscustomobject]@{
+            Machine = $Machine
+            Available = $false
+            Running = $false
+            PipePath = ''
+            PipePresent = $false
+            ProxyRunning = $false
+            SocketPath = ''
+            Detail = "a maquina $Machine nao foi encontrada no inspect"
+        }
+    }
+
+    $connectionInfo = $machineInfo.ConnectionInfo
+    $pipePath = [string]$connectionInfo.PodmanPipe.Path
+    $socketPath = [string]$connectionInfo.PodmanSocket.Path
+    $pipeName = ''
+    if ($pipePath) {
+        $normalizedPipe = ($pipePath -replace '^npipe://', '') -replace '/', '\'
+        $separator = $normalizedPipe.LastIndexOf('\')
+        if ($separator -ge 0) {
+            $pipeName = $normalizedPipe.Substring($separator + 1)
+        }
+    }
+
+    $pipePresent = $false
+    if ($pipeName) {
+        # Enumerar o namespace de pipes nao abre uma conexao e, portanto, nao
+        # consome uma instancia do engine. Test-Path faria exatamente isso.
+        $pipeNames = @(Get-ChildItem '\\.\pipe\' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+        foreach ($existingName in $pipeNames) {
+            if ($existingName -ieq $pipeName) {
+                $pipePresent = $true
+                break
+            }
+        }
+    }
+
+    $proxyRunning = @(Get-Process -Name 'win-sshproxy' -ErrorAction SilentlyContinue).Count -gt 0
+    $running = ([string]$machineInfo.State -ieq 'running')
+    $available = ($pipePresent -and $proxyRunning)
+
+    $detail = "running=$running pipe=$pipePresent proxy=$proxyRunning"
+    if (-not $available) {
+        $detail = "API forwarding indisponivel ($detail)"
+    }
+
+    return [pscustomobject]@{
+        Machine = $Machine
+        Available = $available
+        Running = $running
+        PipePath = $pipePath
+        PipePresent = $pipePresent
+        ProxyRunning = $proxyRunning
+        SocketPath = $socketPath
+        Detail = $detail
+    }
+}
+
+function Remove-PodmanMachineApiSocket {
+    param([string]$SocketPath)
+
+    if (-not $SocketPath) { return }
+
+    $socketRoot = [IO.Path]::GetFullPath((Join-Path $env:TEMP 'podman')).TrimEnd('\') + '\'
+    $fullSocketPath = [IO.Path]::GetFullPath($SocketPath)
+    if (-not $fullSocketPath.StartsWith($socketRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "socket de API do Podman fora do diretorio esperado: $fullSocketPath"
+    }
+    if (-not $fullSocketPath.EndsWith('-api.sock', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "socket de API do Podman com nome inesperado: $fullSocketPath"
+    }
+
+    $socketItem = Get-Item -LiteralPath $fullSocketPath -Force -ErrorAction SilentlyContinue
+    if ($socketItem) {
+        Remove-Item -LiteralPath $fullSocketPath -Force
+        Write-Log "socket local obsoleto do Podman removido: $fullSocketPath"
+    }
+}
+
+function Wait-PodmanMachineApiForwarding {
+    param(
+        [Parameter(Mandatory = $true)][string]$Podman,
+        [Parameter(Mandatory = $true)][string]$Machine,
+        [int]$TimeoutSeconds = 30
+    )
+
+    $state = Get-PodmanMachineApiState -Podman $Podman -Machine $Machine
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($state.Available) { return $state }
+        Start-Sleep -Seconds 1
+        $state = Get-PodmanMachineApiState -Podman $Podman -Machine $Machine
+    }
+    return $state
+}
+
+function Ensure-PodmanMachineApiForwarding {
+    param(
+        [Parameter(Mandatory = $true)][string]$Podman,
+        [Parameter(Mandatory = $true)][string]$Machine,
+        [switch]$ForceRestart
+    )
+
+    $state = Get-PodmanMachineApiState -Podman $Podman -Machine $Machine
+    if (-not $ForceRestart -and $state.Available) {
+        Write-Log "API forwarding do Podman ativo: $Machine ($($state.Detail))"
+        return $state
+    }
+
+    if ($state.Available) {
+        Write-Log "reiniciando API forwarding do Podman: $Machine"
+    } elseif ($state.Running) {
+        Write-Log "maquina Podman $Machine esta running, mas o API forwarding esta indisponivel ($($state.Detail))"
+    } else {
+        Write-Log "iniciando maquina Podman com API forwarding: $Machine"
+    }
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        # O socket local e um reparse point AF_UNIX orfao. Depois de uma
+        # atualizacao ou encerramento nao limpo, ele impede o win-sshproxy de
+        # criar os named pipes. Ele fica fora do disco da VM e pode ser removido
+        # com seguranca depois que a maquina foi parada.
+        $stop = Invoke-Native $Podman @('machine', 'stop', $Machine) 'podman-machine-stop' -Quiet
+        if ($stop.Code -ne 0 -and $stop.Text -notmatch 'not running|nao esta rodando|does not exist') {
+            throw "falha ao parar a maquina Podman $Machine para reparar o API forwarding"
+        }
+
+        Remove-PodmanMachineApiSocket -SocketPath $state.SocketPath
+
+        $start = Invoke-Native $Podman @('machine', 'start', $Machine) 'podman-machine-start'
+        if ($start.Code -ne 0) {
+            throw "falha ao iniciar a maquina Podman $Machine"
+        }
+
+        $state = Wait-PodmanMachineApiForwarding -Podman $Podman -Machine $Machine -TimeoutSeconds 30
+        if ($state.Available) {
+            Write-Log "API forwarding do Podman restaurado: $Machine ($($state.Detail))"
+            return $state
+        }
+
+        Write-Log "API forwarding do Podman ainda indisponivel apos a tentativa $attempt ($($state.Detail))"
+    }
+
+    throw "API forwarding do Podman nao pode ser restaurado na maquina $Machine"
+}
+
 function Start-PodmanMachines {
     $podman = Get-PodmanPath
     if (-not $podman) { throw 'podman.exe nao encontrado' }
@@ -425,16 +605,12 @@ function Start-PodmanMachines {
         Write-Log 'nenhuma maquina Podman encontrada; criando podman-machine-default'
         $r = Invoke-Native $podman @('machine', 'init', '--now') 'podman'
         if ($r.Code -ne 0) { throw 'falha ao criar/iniciar a maquina Podman' }
-    } else {
-        foreach ($m in $machines) {
-            Write-Log "iniciando maquina Podman: $m"
-            $r = Invoke-Native $podman @('machine', 'start', $m) 'podman'
-            $alreadyRunning = ($r.Text -match 'already running|is running|machine is running')
-            if ($r.Code -ne 0 -and -not $alreadyRunning) {
-                throw "falha ao iniciar a maquina Podman $m"
-            }
-            if ($alreadyRunning) { Write-Log "maquina Podman $m ja estava rodando" }
-        }
+        $machines = @(Get-PodmanMachines -Podman $podman)
+    }
+
+    foreach ($m in $machines) {
+        Write-Log "verificando maquina Podman: $m"
+        Ensure-PodmanMachineApiForwarding -Podman $podman -Machine $m | Out-Null
     }
 
     $info = Invoke-Native $podman @('info') 'podman'
@@ -1684,9 +1860,7 @@ function Restart-ContainerEngines {
             Write-Log 'nenhuma maquina Podman para reiniciar'
         } else {
             foreach ($m in $machines) {
-                Invoke-Native $podman @('machine', 'stop', $m) 'podman' | Out-Null
-                $r = Invoke-Native $podman @('machine', 'start', $m) 'podman'
-                if ($r.Code -ne 0) { throw "falha ao reiniciar maquina Podman $m" }
+                Ensure-PodmanMachineApiForwarding -Podman $podman -Machine $m -ForceRestart | Out-Null
             }
             Write-Log 'maquinas Podman reiniciadas'
         }
@@ -1785,6 +1959,15 @@ function Get-ContainerStatus {
         $podmanMachinesDetail = 'nenhuma'
         if ($machines.Count -gt 0) { $podmanMachinesDetail = "total=$($machines.Count)" }
         Add-Check 'maquinas Podman' ($machines.Count -gt 0) $podmanMachinesDetail
+
+        if ($machines.Count -gt 0) {
+            try {
+                $apiState = Get-PodmanMachineApiState -Podman $podman -Machine $machines[0]
+                Add-Check 'API forwarding Podman' $apiState.Available $apiState.Detail
+            } catch {
+                Add-Check 'API forwarding Podman' $false $_.Exception.Message
+            }
+        }
     }
 
     $cdVer = Get-ContainerDesktopLocalVersion

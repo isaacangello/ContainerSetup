@@ -47,11 +47,29 @@ A ação `Registries` faz o fluxo completo:
 
 1. instala/atualiza Docker CLI;
 2. registra e inicia o serviço Docker;
-3. instala/atualiza Podman e inicia a máquina Podman;
-4. instala a build corrigida temporária enquanto a issue `#292` estiver aberta; após o encerramento da issue, só volta à oficial quando existir uma release oficial posterior à `7.2.1`;
-5. fecha o Container Desktop, configura a área **Registries** e reabre o app;
-6. atualiza `registries.conf` no Podman machine por *read-modify-write*, preservando as demais opções e criando backup;
-7. testa busca qualificada e não qualificada no Docker/Podman e o acesso real ao GHCR.
+3. instala/atualiza Podman, inicia a máquina e valida o `win-sshproxy.exe` e o named pipe `podman-machine-default`;
+4. se o socket local do Podman ficou obsoleto, para a máquina, remove somente esse socket temporário e recria o API forwarding;
+5. instala a build corrigida temporária enquanto a issue `#292` estiver aberta; após o encerramento da issue, só volta à oficial quando existir uma release oficial posterior à `7.2.1`;
+6. fecha o Container Desktop, configura a área **Registries** e reabre o app;
+7. atualiza `registries.conf` no Podman machine por *read-modify-write*, preservando as demais opções e criando backup;
+8. testa busca qualificada e não qualificada no Docker/Podman e o acesso real ao GHCR.
+
+## Recuperação do API forwarding do Podman
+
+Uma atualização do Podman pode encerrar o `win-sshproxy.exe` enquanto a máquina continua marcada como `running`. Nesse estado, o CLI funciona por SSH, mas o Container Desktop mostra `Connection timed out` porque o named pipe `podman-machine-default` não existe.
+
+O script detecta essa condição e recupera o endpoint com segurança:
+
+1. para a máquina Podman;
+2. remove somente o socket local obsoleto `podman-machine-default-api.sock` dentro de `%TEMP%\podman` — esse arquivo é um reparse point AF_UNIX temporário, não contém imagens nem dados da VM;
+3. inicia a máquina novamente;
+4. exige que o processo `win-sshproxy.exe` e o named pipe estejam ativos.
+
+A ação `Status` também mostra o estado do API forwarding. A correção pode ser executada isoladamente com:
+
+```powershell
+.\ContainerSetup.ps1 -Action Podman
+```
 
 ## Recuperação do Docker CLI
 
